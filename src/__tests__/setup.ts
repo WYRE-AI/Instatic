@@ -23,11 +23,17 @@ import { GlobalWindow } from 'happy-dom'
 // Equivalent: `disableJavaScriptFileLoading: true` also disables the
 // JavaScript loader that would otherwise fetch `<script src>` URLs from
 // canvas previews.
+//
+// happy-dom 21 disables iframe page loading by default (SSRF hardening), so an
+// <iframe> gets no contentDocument. The canvas tests render breakpoint frames
+// in same-origin iframes, so the test window opts back in. Production
+// GlobalWindow instances keep the safe default.
 const happyWindow = new GlobalWindow({
   url: 'http://localhost/',
   settings: {
     disableCSSFileLoading: true,
     disableJavaScriptFileLoading: true,
+    enableIframePageLoading: true,
   },
 })
 
