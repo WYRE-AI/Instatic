@@ -185,15 +185,15 @@ export async function persistDataRowPublish(
       )
     `
 
+    // WYRE: SQL coalesce keeps the first-publish date on republish (defense in
+    // depth alongside the JS row.publishedAt ?? now resolution). An explicit
+    // override still wins so backdating / setDataRowPublishedAt corrections
+    // remain possible.
     const { rows: updateRows } = await tx<{ id: string }>`
       update data_rows
       set status = 'published',
           active_version_id = ${versionId},
           published_by_user_id = ${publisherUserId},
-          // WYRE: SQL coalesce keeps first-publish date on republish (defense in
-          // depth alongside the JS `row.publishedAt ?? now` resolution). An
-          // explicit override still wins so backdating/`setDataRowPublishedAt`
-          // corrections remain possible.
           published_at = coalesce(${publishedAtOverride ?? null}, published_at, ${now}),
           updated_by_user_id = ${publisherUserId},
           updated_at = ${now}
