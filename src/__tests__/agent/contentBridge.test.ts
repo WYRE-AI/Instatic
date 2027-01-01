@@ -125,6 +125,42 @@ describe('executeContentTool', () => {
     })
   })
 
+  it('forwards an explicit publish date with status published', async () => {
+    let statusArgs: Parameters<ContentBridgeHandle['setDocumentStatus']>[0] | null = null
+    registerHandle({
+      async setDocumentStatus(args) {
+        statusArgs = args
+      },
+    })
+
+    const result = await executeContentTool('content_set_document_status', {
+      documentId: 'doc-1',
+      status: 'published',
+      publishedAt: '2020-03-14T09:30:00.000Z',
+    })
+
+    expect(result.ok).toBe(true)
+    expect(statusArgs).toEqual({
+      documentId: 'doc-1',
+      status: 'published',
+      publishedAt: '2020-03-14T09:30:00.000Z',
+    })
+  })
+
+  it('rejects publishedAt on any status other than published', async () => {
+    const { calls } = registerHandle()
+
+    const result = await executeContentTool('content_set_document_status', {
+      documentId: 'doc-1',
+      status: 'draft',
+      publishedAt: '2020-03-14T09:30:00.000Z',
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain("publishedAt is only accepted with status='published'")
+    expect(calls).toEqual([])
+  })
+
   it('forwards active-document navigation to the live content workspace', async () => {
     let selectedDocumentId: string | null = null
     registerHandle({
@@ -190,6 +226,7 @@ describe('runMcpWorkspaceBridgeConnection', () => {
     globalThis.fetch = (async (_input, init) => {
       requestCount += 1
       if (requestCount === 1) {
+        expect(init?.headers).toEqual({ Accept: 'text/event-stream' })
         const signal = init?.signal as AbortSignal
         expect(signal.aborted).toBe(false)
         connectionSignals.push(signal)
@@ -212,6 +249,7 @@ describe('runMcpWorkspaceBridgeConnection', () => {
       }
 
       const signal = init?.signal as AbortSignal
+      expect(init?.headers).toEqual({ Accept: 'text/event-stream' })
       expect(signal.aborted).toBe(false)
       connectionSignals.push(signal)
       return new Response(null, { status: 401 })

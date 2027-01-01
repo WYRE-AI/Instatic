@@ -2,7 +2,7 @@
  * Editor commands — Publish, Undo, Redo.
  * §4.2 of the Command Spotlight master plan.
  *
- * All commands are gated to workspace: ['site'] only. There is no Save
+ * Publish is for the site; Undo and Redo also work on an email in the builder. There is no Save
  * command: the collab relay persists continuously, so there is nothing to
  * flush from a keystroke.
  * Undo/redo use useEditorStore.getState() (Zustand getState is safe outside React).
@@ -14,10 +14,12 @@
 
 import { StepUpCancelledMessage } from '@admin/shared/StepUp'
 import { publishCmsDraft } from '@core/persistence'
+import { reportPublishWarnings } from '@site/toolbar/reportPublishWarnings'
+import { isOnMainBranch } from '@admin/state/branchStore'
 import type { Command } from '../types'
 
 /** Mirrors `SITE_WRITE_CAPABILITIES` — any holder can save a draft. */
-const SITE_WRITE_CAPABILITIES = [
+export const SITE_WRITE_CAPABILITIES = [
   'site.structure.edit',
   'site.content.edit',
   'site.style.edit',
@@ -34,10 +36,14 @@ export function getEditorCommands(): Command[] {
       keywords: ['publish', 'deploy', 'live', 'production'],
       workspaces: ['site'],
       capability: 'pages.publish',
+      // Publishing only exists on main; on a branch the palette hides it.
+      // A visibility gate, not a relevance one: `when` would hand Publish a
+      // standing +250 on main and pin it above recently run commands.
+      available: () => isOnMainBranch(),
       run: async (ctx) => {
         ctx.closeSpotlight()
         try {
-          await ctx.runStepUp(() => publishCmsDraft())
+          void reportPublishWarnings(await ctx.runStepUp(() => publishCmsDraft()))
         } catch (err) {
           if (err instanceof Error && err.message === StepUpCancelledMessage) return
           console.error('[spotlight] publish failed:', err)
@@ -51,7 +57,7 @@ export function getEditorCommands(): Command[] {
       group: 'editor',
       iconName: 'undo',
       keywords: ['undo', 'revert', 'back'],
-      workspaces: ['site'],
+      workspaces: ['site', 'email'],
       capability: SITE_WRITE_CAPABILITIES,
       when: (ctx) => ctx.editor?.canUndo === true,
       priorityBoost: 1.2,
@@ -69,7 +75,7 @@ export function getEditorCommands(): Command[] {
       group: 'editor',
       iconName: 'redo',
       keywords: ['redo', 'forward'],
-      workspaces: ['site'],
+      workspaces: ['site', 'email'],
       capability: SITE_WRITE_CAPABILITIES,
       when: (ctx) => ctx.editor?.canRedo === true,
       priorityBoost: 1.2,

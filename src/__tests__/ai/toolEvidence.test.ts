@@ -1,5 +1,4 @@
 import { describe, test, expect, afterEach } from 'bun:test'
-import { Type } from '@core/utils/typeboxHelpers'
 import { anthropicDriver } from '../../../server/ai/drivers/anthropic'
 import { ollamaDriver } from '../../../server/ai/drivers/ollama'
 import type { AiStreamRequest } from '../../../server/ai/drivers/types'
@@ -22,6 +21,7 @@ import type {
  *   4. Text-only providers (Ollama/OpenAI-compatible) drop the image with a
  *      one-line note instead of carrying it.
  */
+import { RenderSnapshotInputSchema } from '@core/ai'
 
 const realFetch = globalThis.fetch
 afterEach(() => {
@@ -72,10 +72,8 @@ const renderSnapshotTool: AiTool = {
   description: 'snapshot',
   scope: 'site',
   execution: 'browser',
-  inputSchema: Type.Object({
-    breakpointId: Type.Optional(Type.String()),
-    captureScreenshot: Type.Optional(Type.Boolean()),
-  }),
+  // The advertised schema: it has no `captureScreenshot`, the server adds it.
+  inputSchema: RenderSnapshotInputSchema,
 }
 
 function makeRequest(
@@ -89,7 +87,7 @@ function makeRequest(
     tools: [renderSnapshotTool],
     modelId: 'claude-sonnet-4-6',
     modelCapabilities: caps,
-    credentials: { id: 'cr', providerId: 'anthropic', authMode: 'apiKey', apiKey: 'sk-test', baseUrl: null },
+    credentials: { id: 'cr', providerId: 'anthropic', authMode: 'apiKey', apiKey: 'sk-test', baseUrl: null, internalAddressAllowed: false },
     signal: new AbortController().signal,
     bridge,
     toolContextBase: { db: {} as never, userId: 'u1', scope: 'site', conversationId: 'c1', snapshot: {} },
@@ -238,7 +236,7 @@ describe('text-only providers drop the image with a note (Ollama)', () => {
     }
     const req = makeRequest(bridge, VISION_CAPS, {
       modelId: 'llava',
-      credentials: { id: 'cr', providerId: 'ollama', authMode: 'baseUrl', apiKey: null, baseUrl: 'http://localhost:11434' },
+      credentials: { id: 'cr', providerId: 'ollama', authMode: 'baseUrl', apiKey: null, baseUrl: 'http://localhost:11434', internalAddressAllowed: true },
     })
 
     for await (const _ of ollamaDriver.stream(req)) { void _ }

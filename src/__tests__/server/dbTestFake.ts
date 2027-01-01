@@ -30,5 +30,22 @@ export function createFakeDb(
   }) as DbClient
   fn.unsafe = async (sql: string, params: unknown[] = []) => handler(sql, params)
   fn.transaction = async <T>(cb: (tx: DbClient) => Promise<T>): Promise<T> => cb(fn)
+  // No resource to release; present so fakes satisfy DbClient at runtime, not
+  // only through the `as DbClient` assertion.
+  fn.close = async (): Promise<void> => {}
   return Object.assign(fn, { dialect: 'sqlite' as const })
+}
+
+/**
+ * The public router asks, once per publish version, which published routes
+ * are protected (`server/publish/accessGate.ts`). Fixtures that stub the
+ * database by SQL text have no protected routes: answer those reads with
+ * no rows. Pass the SQL lower-cased and whitespace-collapsed.
+ */
+export function answerAccessIndexRead(sql: string): DbResult | undefined {
+  const isPageRead = sql.includes('data_row_versions.cells_json') && sql.includes("data_rows.table_id = 'pages'")
+  const isTableRead = sql.includes('access_json') && sql.includes('from data_tables')
+  // The slug → id map entry-template targets are resolved through.
+  const isTableSlugRead = sql.includes('select logical_id, slug') && sql.includes('from data_tables')
+  return isPageRead || isTableRead || isTableSlugRead ? { rows: [], rowCount: 0 } : undefined
 }

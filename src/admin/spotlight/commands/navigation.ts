@@ -23,6 +23,8 @@ const CONTENT_ACCESS_CAPABILITIES = [
 /** Mirrors `canAccessUsersWorkspace` in access.ts. */
 const USERS_ACCESS_CAPABILITIES = [
   'users.manage',
+  'members.read',
+  'members.manage',
   'roles.manage',
   'audit.read',
 ] as const
@@ -42,6 +44,12 @@ const PLUGINS_ACCESS_CAPABILITIES = [
   'plugins.configure',
   'plugins.install',
   'plugins.lifecycle',
+] as const
+
+/** Mirrors `canAccessAiWorkspace` in access.ts. */
+const AI_ACCESS_CAPABILITIES = [
+  'ai.providers.manage',
+  'ai.audit.read',
 ] as const
 
 export function getNavigationCommands(): Command[] {
@@ -113,6 +121,34 @@ export function getNavigationCommands(): Command[] {
       capability: PLUGINS_ACCESS_CAPABILITIES,
       run: (ctx) => {
         ctx.navigate('/admin/plugins')
+        ctx.closeSpotlight()
+      },
+    },
+    {
+      id: 'navigation.goToAi',
+      title: 'Go to AI settings',
+      subtitle: 'Manage providers, defaults, connections, and usage',
+      group: 'navigation',
+      iconName: 'ai-box-solid',
+      keywords: ['ai', 'models', 'providers', 'openai', 'anthropic', 'ollama', 'mcp'],
+      workspaces: ['any'],
+      capability: AI_ACCESS_CAPABILITIES,
+      run: (ctx) => {
+        ctx.navigate('/admin/ai')
+        ctx.closeSpotlight()
+      },
+    },
+    {
+      id: 'navigation.goToEmail',
+      title: 'Go to Email',
+      subtitle: 'Manage connectors, the sender, templates, and delivery activity',
+      group: 'navigation',
+      iconName: 'mail-solid',
+      keywords: ['email', 'mail', 'smtp', 'ses', 'templates', 'sender', 'delivery'],
+      workspaces: ['any'],
+      capability: 'mail.manage',
+      run: (ctx) => {
+        ctx.navigate('/admin/email')
         ctx.closeSpotlight()
       },
     },

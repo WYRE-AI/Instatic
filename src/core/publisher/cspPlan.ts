@@ -91,6 +91,14 @@ export function createBaseCspPlan(opts: {
   // invisible in the markup: the element is correct, the URL resolves, and
   // only the console says why nothing happens.
   setCspDirective(plan, 'media-src', ["'self'", 'data:', 'https:'])
+  // Fonts, for the third time and the same reason — but this one bites more
+  // often than the other two. Base64 `@font-face` sources are routine in
+  // third-party CSS (icon fonts especially), so a site brought in through
+  // Site Import ships them without the author ever having written one.
+  // Falling back to `default-src 'self'` blocked every such face, and the
+  // only symptom was a console line: the stylesheet is intact, the rule
+  // parses, the text just silently renders in the fallback family.
+  setCspDirective(plan, 'font-src', ["'self'", 'data:', 'https:'])
   setCspDirective(plan, 'frame-src', ["'none'"])
   setCspDirective(plan, 'worker-src', opts.anyScriptTag ? ["'self'", 'blob:'] : ["'none'"])
   return plan
@@ -148,4 +156,39 @@ export function rewriteCspMeta(html: string, mutate: (plan: CspPlan) => void): s
     mutate(plan)
     return cspMetaTag(plan)
   })
+}
+
+/**
+ * Put the document's own policy back after something rewrote the document.
+ *
+ * `trusted` is the document as the host built it, `rewritten` what came back.
+ * A `<meta>` policy only holds when the parser meets it before any code, and
+ * searching rewritten markup for the tag cannot prove that (it may sit in a
+ * comment, or below a script). So the head must be untouched up to and
+ * including the tag; otherwise a doctype of our own and the tag go first,
+ * where nothing the rewrite left can precede them.
+ */
+export function restoreCspMeta(trusted: string, rewritten: string): string {
+  const match = CSP_META_PATTERN.exec(trusted)
+  if (!match) return rewritten
+  if (rewritten.startsWith(trusted.slice(0, match.index + match[0].length))) return rewritten
+  // HTML's own whitespace, not `\s`: any other character ahead of the tag
+  // opens the body, and a policy in the body is ignored.
+  const rest = rewritten.replace(/^[\t\n\f\r ]*<!doctype[^>]*>/i, '')
+  return `<!DOCTYPE html>\n${match[0]}${rest}`
+}
+
+/**
+ * Insert `block` directly after the document's CSP `<meta>` tag. Returns `null`
+ * when the document has none.
+ *
+ * A `<meta>` policy only governs what the parser reaches AFTER it, so anything
+ * spliced into `<head>` on a plugin's behalf has to land below the policy, or
+ * that code would run (and load whatever it likes) before the policy exists.
+ */
+export function insertAfterCspMeta(html: string, block: string): string | null {
+  const match = CSP_META_PATTERN.exec(html)
+  if (!match) return null
+  const end = match.index + match[0].length
+  return `${html.slice(0, end)}\n${block}${html.slice(end)}`
 }

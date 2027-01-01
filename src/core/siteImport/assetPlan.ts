@@ -3,12 +3,15 @@
  * then normalise all URL-shaped values in the plan to FileMap keys so that
  * `applyAssetRewrites` can do exact-string replacement.
  *
- * Two sources of asset references:
- *   1. PageNode props — `src`, `href`, `srcset` values set by the HTML
+ * Three sources of asset references:
+ *   1. PageNode props — `src`, `href`, `srcset`, `videoUrl`, `poster` values set by the HTML
  *      importer from element attributes, plus imported `htmlAttributes` bags
  *      such as `data-bg-src`.
  *   2. CSS rule styles — `url(...)` payloads recorded by Phase 1's
  *      `cssToStyleRules` in the returned `AssetRef[]`.
+ *   3. Page head settings (`PagePlan.seo`) — the favicon, Open Graph and
+ *      Twitter images, and extra `<link>` hrefs (preloads, touch icons,
+ *      alternates). See `normalizeSeo`.
  *
  * After normalisation:
  *   - URL-shaped props in node fragments are replaced with their FileMap key
@@ -22,13 +25,17 @@
  * asset list; only files present in the FileMap are included.
  */
 
-import { dirname, joinPaths } from './paths'
+import {
+  NON_ASSET_MIME_PREFIXES,
+  resolveAndRecord,
+  type AssetResolver,
+} from './assetResolver'
+import { normalizeHeadSeoUrls } from './headSeo'
 import type { PageNode } from '@core/page-tree'
 import type { ImportFragment } from '@core/htmlImport'
 import type { FontFileFormat } from '@core/fonts'
 import type {
   FileMap,
-  ImportWarning,
   PagePlan,
   AssetRef,
   NewStyleRule,
@@ -36,14 +43,23 @@ import type {
   ImportFontFamily,
   ImportFontFile,
   ImportStylesheet,
+  ImportAsset,
 } from './types'
+import type { ImportWarning } from './warnings'
 import { guessMimeType, isImportUploadableMimeType } from './mimeTypes'
 
 // ---------------------------------------------------------------------------
 // Props that may contain relative asset URLs in page nodes
 // ---------------------------------------------------------------------------
 
-const URL_BEARING_PROPS: ReadonlySet<string> = new Set(['src', 'href', 'srcset'])
+/**
+ * Node props that carry an asset URL. `videoUrl` is where the HTML importer
+ * stores a `<video src>` / first `<source src>`; without it an imported video
+ * kept its relative path. `poster` carries the native preview image.
+ * Shared with `applyAssetRewrites`
+ * so normalisation and rewrite always agree on the same props.
+ */
+export const URL_BEARING_PROPS: ReadonlySet<string> = new Set(['src', 'href', 'srcset', 'videoUrl', 'poster'])
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -61,15 +77,16 @@ export interface CssFileResult {
 }
 
 /**
- * A stylesheet kept as a file (`mode: 'file'`), pre-flattening. Each part is
+ * A stylesheet imported as a file (kept `mode: 'file'`, or unlinked and
+ * site-wide), pre-flattening. Each part is
  * one source file of the sheet's expanded `@import` graph, in cascade order —
  * kept separate until url() normalisation because relative `url(...)` paths
  * resolve against the PART's own directory, not the top-level sheet's.
  */
 export interface RawStylesheetSource {
-  /** FileMap key of the top-level linked CSS file. */
+  /** FileMap key of the top-level CSS file. */
   path: string
-  /** HTML FileMap sources that linked this stylesheet. */
+  /** HTML FileMap sources that linked this stylesheet. Empty for an unlinked, site-wide sheet. */
   pageSources: string[]
   /** Cascade ordering within the user-stylesheet bundle. */
   priority: number
@@ -91,7 +108,7 @@ interface AssetPlanResult {
    */
   fonts: ImportFontFamily[]
   /** Deduplicated asset list for upload, keyed by FileMap path. */
-  assets: { sourcePath: string; mimeType: string; bytes: Uint8Array }[]
+  assets: ImportAsset[]
   warnings: ImportWarning[]
 }
 
@@ -105,7 +122,7 @@ const FONT_FORMAT_RANK: Record<FontFileFormat, number> = {
 
 /** Map a FileMap key's extension to a font format, or null if not a font. */
 function fontFormatForPath(path: string): FontFileFormat | null {
-  const lower = path.split('?')[0].toLowerCase()
+  const lower = path.toLowerCase()
   if (lower.endsWith('.woff2')) return 'woff2'
   if (lower.endsWith('.woff')) return 'woff'
   if (lower.endsWith('.ttf')) return 'ttf'
@@ -132,26 +149,27 @@ export function buildAssetPlan(
 ): AssetPlanResult {
   const warnings: ImportWarning[] = []
   /** Deduplicated assets by FileMap key. */
-  const assetMap = new Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>()
+  const assetMap = new Map<string, ImportAsset>()
+  const resolver: AssetResolver = { fileMap, assetMap, warnings, reportedMissing: new Set() }
 
   // --- Normalise node fragments ---
   const normalizedPagePlans: PagePlan[] = pagePlans.map((plan) => {
-    const normalizedFragment = normalizeFragment(
-      plan.nodeFragment,
-      plan.source,
-      fileMap,
-      assetMap,
-    )
-    return { ...plan, nodeFragment: normalizedFragment }
+    const normalizedFragment = normalizeFragment(plan.nodeFragment, plan.source, plan.imageAlts, resolver)
+    return { ...plan, nodeFragment: normalizedFragment, seo: normalizeHeadSeoUrls(plan.seo, plan.source, resolver) }
   })
 
   // --- Normalise CSS rules ---
+  // Every rule is stamped with its import origin (stylesheet + ordinal) —
+  // the durable identity a later re-import reconciles against, so the same
+  // rule arriving again replaces itself instead of piling up (#404).
   const normalizedStyleRules: NewStyleRule[] = []
   const styleRuleSources: string[] = []
   for (const { cssPath, rules, assetRefs } of cssFileResults) {
-    const normalized = normalizeRules(rules, assetRefs, cssPath, fileMap, assetMap)
-    normalizedStyleRules.push(...normalized)
-    for (let i = 0; i < normalized.length; i++) styleRuleSources.push(cssPath)
+    const normalized = normalizeRules(rules, assetRefs, cssPath, resolver)
+    normalized.forEach((rule, ordinal) => {
+      normalizedStyleRules.push({ ...rule, origin: { source: cssPath, ordinal } })
+      styleRuleSources.push(cssPath)
+    })
   }
 
   // --- Flatten + normalise kept stylesheets (mode 'file') ---
@@ -165,7 +183,7 @@ export function buildAssetPlan(
     priority: sheet.priority,
     content: sheet.parts
       .map((part) => {
-        const normalized = normalizeRawCssUrls(part.cssText, part.cssPath, fileMap, assetMap)
+        const normalized = normalizeRawCssUrls(part.cssText, part.cssPath, resolver)
         return sheet.parts.length > 1
           ? `/* ${part.cssPath.replace(/\*\//g, '*\\/')} */\n${normalized}`
           : normalized
@@ -174,7 +192,7 @@ export function buildAssetPlan(
   }))
 
   // --- Resolve @font-face blocks into custom font families ---
-  const fonts = buildFontFamilies(cssFileResults, fileMap, assetMap, warnings)
+  const fonts = buildFontFamilies(cssFileResults, resolver)
 
   // --- Sweep up unreferenced media/font files ---
   //
@@ -204,16 +222,11 @@ export function buildAssetPlan(
  * `normalizeCssBag` for stylesheets kept as files. External URLs and
  * unresolved paths pass through untouched.
  */
-function normalizeRawCssUrls(
-  cssText: string,
-  basePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
-): string {
+function normalizeRawCssUrls(cssText: string, basePath: string, resolver: AssetResolver): string {
   return cssText.replace(
     /url\(\s*(['"]?)([^'")\n]+)\1\s*\)/g,
     (match, _quote: string, rawUrl: string) => {
-      const fileMapKey = resolveAndRecord(rawUrl.trim(), basePath, fileMap, assetMap)
+      const fileMapKey = resolveAndRecord(rawUrl.trim(), basePath, resolver)
       return fileMapKey ? `url('${fileMapKey}')` : match
     },
   )
@@ -235,9 +248,7 @@ function normalizeRawCssUrls(
  */
 function buildFontFamilies(
   cssFileResults: CssFileResult[],
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
-  warnings: ImportWarning[],
+  resolver: AssetResolver,
 ): ImportFontFamily[] {
   // family-lowercase → { display family, files, seen (variant) }
   const byFamily = new Map<string, { family: string; files: ImportFontFile[]; seenVariants: Set<string> }>()
@@ -249,7 +260,7 @@ function buildFontFamilies(
       // Pick the best resolvable src among the face's fallback urls.
       let best: { src: string; format: FontFileFormat } | null = null
       for (const rawUrl of face.srcUrls) {
-        const fileMapKey = resolveAndRecord(rawUrl, cssPath, fileMap, assetMap)
+        const fileMapKey = resolveAndRecord(rawUrl, cssPath, resolver)
         if (!fileMapKey) continue
         const format = fontFormatForPath(fileMapKey)
         if (!format) continue
@@ -259,7 +270,7 @@ function buildFontFamilies(
       }
 
       if (!best) {
-        warnings.push({
+        resolver.warnings.push({
           kind: 'external-font',
           message: `@font-face "${face.family}" (${face.variant}) has no bundled font file — skipped. Re-add it via Typography → Upload custom font.`,
           selector: face.family,
@@ -282,6 +293,7 @@ function buildFontFamilies(
         variant: face.variant,
         format: best.format,
         src: best.src,
+        ...(face.fontDisplay ? { fontDisplay: face.fontDisplay } : {}),
         ...(face.unicodeRange ? { unicodeRange: face.unicodeRange } : {}),
       })
     }
@@ -297,18 +309,25 @@ function buildFontFamilies(
 function normalizeFragment(
   fragment: ImportFragment,
   htmlFilePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
+  imageAlts: Record<string, string>,
+  resolver: AssetResolver,
 ): ImportFragment {
   const normalizedNodes: Record<string, PageNode> = {}
 
   for (const [id, node] of Object.entries(fragment.nodes)) {
-    const newProps = normalizeNodeProps(node.props, htmlFilePath, fileMap, assetMap)
+    const newProps = normalizeNodeProps(node.props, htmlFilePath, resolver)
+    // The authored alt rides on the planned asset so the Media Library record
+    // is created with it. First page to describe a file wins.
+    const alt = imageAlts[id]
+    if (alt !== undefined && typeof newProps.src === 'string') {
+      const asset = resolver.assetMap.get(newProps.src)
+      if (asset && asset.altText === undefined) asset.altText = alt
+    }
     // Inline background images live on `node.inlineStyles` as CSS `url(...)`
     // payloads — normalise them to FileMap keys exactly like CSS-rule
     // background values so `applyAssetRewrites` can swap in the media URL.
     const newInlineStyles = node.inlineStyles
-      ? normalizeCssBag(node.inlineStyles as Record<string, string>, htmlFilePath, fileMap, assetMap)
+      ? normalizeCssBag(node.inlineStyles as Record<string, string>, htmlFilePath, resolver)
       : undefined
     normalizedNodes[id] = {
       ...node,
@@ -321,10 +340,10 @@ function normalizeFragment(
     ? {
         ...fragment.body,
         props: fragment.body.props
-          ? normalizeNodeProps(fragment.body.props, htmlFilePath, fileMap, assetMap)
+          ? normalizeNodeProps(fragment.body.props, htmlFilePath, resolver)
           : undefined,
         inlineStyles: fragment.body.inlineStyles
-          ? normalizeCssBag(fragment.body.inlineStyles, htmlFilePath, fileMap, assetMap)
+          ? normalizeCssBag(fragment.body.inlineStyles, htmlFilePath, resolver)
           : undefined,
       }
     : undefined
@@ -340,8 +359,7 @@ function normalizeFragment(
 function normalizeCssBag(
   bag: Record<string, string>,
   basePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
+  resolver: AssetResolver,
 ): Record<string, string> {
   const out: Record<string, string> = { ...bag }
   for (const [prop, val] of Object.entries(out)) {
@@ -349,7 +367,7 @@ function normalizeCssBag(
     out[prop] = val.replace(
       /url\(\s*(['"]?)([^'")\n]+)\1\s*\)/g,
       (match, _quote: string, rawUrl: string) => {
-        const fileMapKey = resolveAndRecord(rawUrl.trim(), basePath, fileMap, assetMap)
+        const fileMapKey = resolveAndRecord(rawUrl.trim(), basePath, resolver)
         return fileMapKey ? `url('${fileMapKey}')` : match
       },
     )
@@ -360,8 +378,7 @@ function normalizeCssBag(
 function normalizeNodeProps(
   props: Record<string, unknown>,
   htmlFilePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
+  resolver: AssetResolver,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = { ...props }
 
@@ -370,11 +387,11 @@ function normalizeNodeProps(
     if (typeof val !== 'string' || val.length === 0) continue
 
     if (propKey === 'srcset') {
-      result[propKey] = normalizeSrcset(val, htmlFilePath, fileMap, assetMap)
+      result[propKey] = normalizeSrcset(val, htmlFilePath, resolver)
       continue
     }
 
-    const fileMapKey = resolveAndRecord(val, htmlFilePath, fileMap, assetMap)
+    const fileMapKey = resolveAndRecord(val, htmlFilePath, resolver)
     if (fileMapKey !== null) result[propKey] = fileMapKey
     // If null: external URL or not in FileMap — leave original value
   }
@@ -383,7 +400,7 @@ function normalizeNodeProps(
   if (isStringRecord(htmlAttributes)) {
     const normalizedAttrs: Record<string, string> = { ...htmlAttributes }
     for (const [attrName, attrValue] of Object.entries(normalizedAttrs)) {
-      const fileMapKey = resolveAndRecord(attrValue, htmlFilePath, fileMap, assetMap)
+      const fileMapKey = resolveAndRecord(attrValue, htmlFilePath, resolver)
       if (fileMapKey !== null) normalizedAttrs[attrName] = fileMapKey
     }
     result['htmlAttributes'] = normalizedAttrs
@@ -397,17 +414,12 @@ function normalizeNodeProps(
  * Format: `url1 2x, url2 1x` or `url1 800w, url2 1200w`.
  * Only the URL parts are replaced; the descriptor (2x, 800w) is preserved.
  */
-function normalizeSrcset(
-  srcset: string,
-  htmlFilePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
-): string {
+function normalizeSrcset(srcset: string, htmlFilePath: string, resolver: AssetResolver): string {
   const parts = srcset.split(',').map((s) => s.trim()).filter(Boolean)
   const normalized = parts.map((part) => {
     const [urlPart, ...descriptors] = part.split(/\s+/)
     if (!urlPart) return part
-    const fileMapKey = resolveAndRecord(urlPart, htmlFilePath, fileMap, assetMap)
+    const fileMapKey = resolveAndRecord(urlPart, htmlFilePath, resolver)
     const url = fileMapKey ?? urlPart
     return descriptors.length > 0 ? `${url} ${descriptors.join(' ')}` : url
   })
@@ -422,8 +434,7 @@ function normalizeRules(
   rules: NewStyleRule[],
   assetRefs: AssetRef[],
   cssFilePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
+  resolver: AssetResolver,
 ): NewStyleRule[] {
   if (assetRefs.length === 0) return rules
 
@@ -438,8 +449,11 @@ function normalizeRules(
     bucket.push(ref)
   }
 
-  const normalized = rules.map((rule, ruleIdx) => {
-    const refs = refsByRule.get(ruleIdx)
+  // A ref's `ruleIndex` is its rule's position at parse time, which the parser
+  // also stamps as `rule.order`. Token extraction can drop an emptied root rule
+  // afterwards, shifting every later rule in the array, so match on `order`.
+  const normalized = rules.map((rule) => {
+    const refs = refsByRule.get(rule.order)
     if (!refs || refs.length === 0) return rule
 
     const newStyles = { ...rule.styles } as Record<string, unknown>
@@ -452,7 +466,7 @@ function normalizeRules(
     }
 
     for (const ref of refs) {
-      const fileMapKey = resolveAndRecord(ref.rawUrl, cssFilePath, fileMap, assetMap)
+      const fileMapKey = resolveAndRecord(ref.rawUrl, cssFilePath, resolver)
       if (fileMapKey === null) continue // external or not in FileMap
 
       if (ref.rawCss === true) {
@@ -489,10 +503,11 @@ function normalizeRules(
   // want the underlying file in `plan.assets` so the user gets the binary in
   // their media library; the @font-face declaration itself is lost, but the
   // file is recoverable.
+  const emittedOrders = new Set(rules.map((rule) => rule.order))
   for (const [ruleIdx, refs] of refsByRule) {
-    if (ruleIdx < normalized.length) continue
+    if (emittedOrders.has(ruleIdx)) continue
     for (const ref of refs) {
-      resolveAndRecord(ref.rawUrl, cssFilePath, fileMap, assetMap)
+      resolveAndRecord(ref.rawUrl, cssFilePath, resolver)
     }
   }
 
@@ -503,88 +518,9 @@ function normalizeRules(
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** URLs that should always pass through unchanged (external + special schemes). */
-const EXTERNAL_URL_RE = /^https?:\/\/|^\/\/|^data:|^mailto:|^tel:|^#/
-
 function isStringRecord(value: unknown): value is Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   return Object.values(value).every((entry) => typeof entry === 'string')
-}
-
-/**
- * MIME type prefixes that identify web document / script sources.
- *
- * Files with these types are processed by the pipeline as pages or style
- * sources, not uploaded to the media library.  An `<a href="about.html">`
- * anchor should never cause `about.html` to appear in `plan.assets`, even
- * if the file exists in the FileMap.
- */
-const NON_ASSET_MIME_PREFIXES: readonly string[] = [
-  'text/html',
-  'text/css',
-  'text/javascript',
-  'application/javascript',
-  'application/x-javascript',
-]
-
-/**
- * Resolve a raw URL relative to `basePath`, look it up in the FileMap,
- * register the asset in `assetMap`, and return the FileMap key.
- *
- * Returns null when:
- *   - the URL is external / uses a special scheme,
- *   - the resolved path is not in the FileMap, or
- *   - the resolved file is a web document / script (HTML, CSS, JS), or any
- *     other MIME the CMS media endpoint cannot store.
- */
-function resolveAndRecord(
-  rawUrl: string,
-  basePath: string,
-  fileMap: FileMap,
-  assetMap: Map<string, { sourcePath: string; mimeType: string; bytes: Uint8Array }>,
-): string | null {
-  if (!rawUrl || EXTERNAL_URL_RE.test(rawUrl)) return null
-
-  const fileMapKey = resolveRelativePath(rawUrl, basePath)
-  if (!fileMapKey) return null
-
-  const entry = fileMap.files[fileMapKey]
-  if (!entry) return null
-
-  const mimeType = entry.mimeType ?? guessMimeType(fileMapKey)
-
-  // HTML, CSS, and JS files are page/style sources — never upload them as
-  // media assets.  An anchor <a href="other-page.html"> must not cause
-  // "other-page.html" to appear in plan.assets. Likewise, source companions
-  // such as SCSS, sourcemaps, PHP mail handlers, and OS metadata are not
-  // public media assets and would be rejected by the media endpoint.
-  if (NON_ASSET_MIME_PREFIXES.some((prefix) => mimeType.toLowerCase().startsWith(prefix))) {
-    return null
-  }
-  if (!isImportUploadableMimeType(mimeType)) return null
-
-  if (!assetMap.has(fileMapKey)) {
-    assetMap.set(fileMapKey, { sourcePath: fileMapKey, mimeType, bytes: entry.bytes })
-  }
-
-  return fileMapKey
-}
-
-/**
- * Resolve a raw URL against a base file path to produce a FileMap key.
- * Returns null for traversal-escaping paths or empty strings.
- */
-function resolveRelativePath(rawUrl: string, basePath: string): string | null {
-  const baseDir = dirname(basePath)
-
-  const resolved = rawUrl.startsWith('/')
-    ? rawUrl.slice(1) // root-relative: strip leading /
-    : joinPaths(baseDir, rawUrl)
-
-  // Reject escaped or empty results
-  if (!resolved || resolved.startsWith('../')) return null
-
-  return resolved
 }
 
 /** Replace a raw URL payload inside a CSS `url()` expression with the FileMap key. */
@@ -593,6 +529,6 @@ function replaceRawUrlInValue(value: string, rawUrl: string, fileMapKey: string)
   const escaped = rawUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   // Match url(), url(''), url("") variants
   const re = new RegExp(`url\\(\\s*(['"]?)${escaped}\\1\\s*\\)`, 'g')
-  return value.replace(re, `url('${fileMapKey}')`)
+  // A function, so a `$` in the file name is not read as a replacement pattern.
+  return value.replace(re, () => `url('${fileMapKey}')`)
 }
-

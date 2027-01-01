@@ -14,7 +14,6 @@ import { useWorkspaceLayout } from '@admin/state/workspaceLayout'
 import { useEditorStore } from '@site/store/store'
 import { makeSite } from '../fixtures'
 import { Toolbar } from '@site/toolbar/Toolbar'
-import { AdminSectionNavigation } from '@admin/shared/AdminSectionNavigation'
 import type { CmsCurrentUser } from '@core/persistence'
 import { CORE_CAPABILITIES } from '@core/capabilities'
 import { executeContentTool } from '@content/agent/contentBridge'
@@ -471,7 +470,6 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="site"
-                  adminNavigationSlot={<AdminSectionNavigation section="site" />}
                   rightSlot={<span>right</span>}
                 />
                 <LocationProbe />
@@ -484,7 +482,6 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="content"
-                  adminNavigationSlot={<AdminSectionNavigation section="content" />}
                   rightSlot={<span>right</span>}
                 />
                 <LocationProbe />
@@ -514,15 +511,10 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="site"
-                  adminNavigationSlot={(
-                    <AdminSectionNavigation
-                      section="site"
-                      onWorkspaceNavigateStart={() => {
-                        transitionStarts.push('content')
-                        return 180
-                      }}
-                    />
-                  )}
+                  onWorkspaceNavigateStart={() => {
+                    transitionStarts.push('content')
+                    return 180
+                  }}
                   rightSlot={<span>site controls</span>}
                 />
                 <LocationProbe />
@@ -535,7 +527,6 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="content"
-                  adminNavigationSlot={<AdminSectionNavigation section="content" />}
                   rightSlot={<span>content controls</span>}
                 />
                 <LocationProbe />
@@ -578,15 +569,10 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="site"
-                  adminNavigationSlot={(
-                    <AdminSectionNavigation
-                      section="site"
-                      onWorkspaceNavigateStart={() => new Promise<void>((resolve) => {
-                        transitionStarts.push('content')
-                        resolveNavigation = resolve
-                      })}
-                    />
-                  )}
+                  onWorkspaceNavigateStart={() => new Promise<void>((resolve) => {
+                    transitionStarts.push('content')
+                    resolveNavigation = resolve
+                  })}
                   rightSlot={<span>site controls</span>}
                 />
                 <LocationProbe />
@@ -599,7 +585,6 @@ describe('ContentPage', () => {
               <>
                 <Toolbar
                   section="content"
-                  adminNavigationSlot={<AdminSectionNavigation section="content" />}
                   rightSlot={<span>content controls</span>}
                 />
                 <LocationProbe />
@@ -920,6 +905,46 @@ describe('ContentPage', () => {
     expect(screen.queryByTestId('content-settings-panel')).toBeNull()
     expect(screen.getByTestId('right-sidebar').getAttribute('data-expanded')).toBe('false')
     expect(useWorkspaceLayout.getState().rightPanel.collapsed).toBe(true)
+  })
+
+  it('keeps the stored title in the list when a list load resolves after a create', async () => {
+    // `createUntitledEntry` stores "Untitled" on the server but hands the editor
+    // a copy whose title is blank, so the title field shows its placeholder. If
+    // the in-flight list load resolves *after* that create, the workspace used
+    // to merge the editor's blank copy back into the list and the sidebar
+    // rendered an empty row. Which request won was scheduling luck, so this
+    // test pins the losing order down instead of waiting for it to reappear.
+    const baseFetch = globalThis.fetch
+    let releaseInitialList: () => void = () => {}
+    const initialListHeld = new Promise<void>((resolve) => { releaseInitialList = resolve })
+    let heldTheListGet = false
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        !heldTheListGet &&
+        String(input) === '/admin/api/cms/data/tables/posts/rows' &&
+        init?.method === 'GET'
+      ) {
+        heldTheListGet = true
+        await initialListHeld
+      }
+      return baseFetch(input, init)
+    }
+
+    render(
+      <AdminTestProviders>
+        <ContentPage />
+      </AdminTestProviders>,
+    )
+
+    const postsRegion = await screen.findByRole('region', { name: 'Posts' })
+    fireEvent.click(within(postsRegion).getByRole('button', { name: /new post/i }))
+    expect(await screen.findByTestId('content-settings-panel')).toBeDefined()
+
+    // The create has landed; now let the older list response arrive.
+    releaseInitialList()
+
+    expect(await within(postsRegion).findByText('Untitled')).toBeDefined()
   })
 
   it('shows entry authors in the content list and reassigns the selected entry author', async () => {
@@ -1956,8 +1981,8 @@ describe('ContentPage', () => {
 
     expect(src).toContain("'Retry publish'")
     expect(src).toContain("'Published'")
-    expect(src).toContain('statusLabel={isCleanPublished ? null : statusText}')
-    expect(src).toContain('publishDisabled={!selectedEntry || !canPublish || isPublishing || isCleanPublished}')
+    expect(src).toContain('isCleanPublished ? null : statusText}')
+    expect(src).toContain('publishDisabled={!selectedEntry || !canPublish || isPublishing || isCleanPublished || branchGate.onBranch}')
     expect(src).not.toContain("'Live'")
     expect(src).toContain('isCleanPublished ? CheckIcon')
     expect(src).not.toContain("'Publish failed'")

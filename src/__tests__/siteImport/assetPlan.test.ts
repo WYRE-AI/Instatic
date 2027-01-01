@@ -45,6 +45,91 @@ describe('buildAssetPlan — img src normalisation', () => {
     expect(assets.some((a) => a.sourcePath === 'images/hero.png')).toBe(true)
   })
 
+  it('matches a root-relative img src to a unique FileMap suffix', () => {
+    const sourcePath = 'passthrough/wp-content/uploads/x.png'
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt('<html><body><img src="/wp-content/uploads/x.png"></body></html>') },
+      [sourcePath]: { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const { pagePlan } = makeHtmlPagePlan(
+      'index.html',
+      new TextDecoder().decode(fileMap.files['index.html']!.bytes),
+      fileMap,
+    )
+    const { normalizedPagePlans, assets } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const imageNode = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find(
+      (node) => node.moduleId === 'base.image',
+    )
+    expect(imageNode?.props['src']).toBe(sourcePath)
+    expect(assets.some((asset) => asset.sourcePath === sourcePath)).toBe(true)
+  })
+
+  it('prefers an exact FileMap key over a suffix match', () => {
+    const exactPath = 'wp-content/uploads/x.png'
+    const prefixedPath = `export-root/${exactPath}`
+    const exactBytes = txt('exact')
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt('<html><body><img src="/wp-content/uploads/x.png"></body></html>') },
+      [exactPath]: { bytes: exactBytes, mimeType: 'image/png' },
+      [prefixedPath]: { bytes: txt('prefixed'), mimeType: 'image/png' },
+    })
+    const { pagePlan } = makeHtmlPagePlan(
+      'index.html',
+      new TextDecoder().decode(fileMap.files['index.html']!.bytes),
+      fileMap,
+    )
+    const { normalizedPagePlans, assets } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const imageNode = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find(
+      (node) => node.moduleId === 'base.image',
+    )
+    expect(imageNode?.props['src']).toBe(exactPath)
+    expect(assets.find((asset) => asset.sourcePath === exactPath)?.bytes).toBe(exactBytes)
+  })
+
+  it('leaves an ambiguous suffix unresolved and warns', () => {
+    const rawSrc = '/wp-content/uploads/x.png'
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt(`<html><body><img src="${rawSrc}"></body></html>`) },
+      'first/wp-content/uploads/x.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+      'second/wp-content/uploads/x.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const { pagePlan } = makeHtmlPagePlan(
+      'index.html',
+      new TextDecoder().decode(fileMap.files['index.html']!.bytes),
+      fileMap,
+    )
+    const { normalizedPagePlans, warnings } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const imageNode = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find(
+      (node) => node.moduleId === 'base.image',
+    )
+    expect(imageNode?.props['src']).toBe(rawSrc)
+    expect(warnings.map((warning) => warning.kind)).toEqual(['unresolved-asset'])
+    expect(warnings[0]?.path).toBe('wp-content/uploads/x.png')
+  })
+
+  it('requires a suffix match to start at a path-segment boundary', () => {
+    const rawSrc = '/content/uploads/x.png'
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt(`<html><body><img src="${rawSrc}"></body></html>`) },
+      'wp-content/uploads/x.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const { pagePlan } = makeHtmlPagePlan(
+      'index.html',
+      new TextDecoder().decode(fileMap.files['index.html']!.bytes),
+      fileMap,
+    )
+    const { normalizedPagePlans, warnings } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const imageNode = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find(
+      (node) => node.moduleId === 'base.image',
+    )
+    expect(imageNode?.props['src']).toBe(rawSrc)
+    expect(warnings.map((warning) => warning.kind)).toEqual(['unresolved-asset'])
+  })
+
   it('leaves external URLs unchanged', () => {
     const fileMap = makeFileMap({
       'index.html': { bytes: txt('<html><body><img src="https://cdn.example.com/img.png"></body></html>') },
@@ -65,6 +150,21 @@ describe('buildAssetPlan — img src normalisation', () => {
     const { pagePlan } = makeHtmlPagePlan('index.html', new TextDecoder().decode(fileMap.files['index.html']!.bytes), fileMap)
     const { assets } = buildAssetPlan([pagePlan], [], fileMap)
     expect(assets).toHaveLength(0)
+  })
+})
+
+describe('buildAssetPlan — video normalisation', () => {
+  it('normalises a <video><source> URL to a FileMap key and records the asset', () => {
+    const fileMap = makeFileMap({
+      'pages/index.html': { bytes: txt('<html><body><video autoplay muted loop><source src="../videos/bg.mp4"></video></body></html>') },
+      'videos/bg.mp4': { bytes: txt('mp4'), mimeType: 'video/mp4' },
+    })
+    const { pagePlan } = makeHtmlPagePlan('pages/index.html', new TextDecoder().decode(fileMap.files['pages/index.html']!.bytes), fileMap)
+    const { normalizedPagePlans, assets } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const videoNode = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find((n) => n.moduleId === 'base.video')
+    expect(videoNode?.props['videoUrl']).toBe('videos/bg.mp4')
+    expect(assets.some((a) => a.sourcePath === 'videos/bg.mp4')).toBe(true)
   })
 })
 
@@ -170,6 +270,19 @@ describe('buildAssetPlan — CSS url() normalisation', () => {
     expect(assets.some((a) => a.sourcePath === 'images/bg.png')).toBe(true)
   })
 
+  it('keeps a $ in the file name when it rewrites url()', () => {
+    const css = `body { background-image: url('../images/bg$1.png') }`
+    const fileMap = makeFileMap({
+      'styles/main.css': { bytes: txt(css), mimeType: 'text/css' },
+      'images/bg$1.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const { rules, assetRefs } = cssToStyleRules(css)
+    const cssFileResults: CssFileResult[] = [{ cssPath: 'styles/main.css', rules, assetRefs }]
+    const { normalizedStyleRules } = buildAssetPlan([], cssFileResults, fileMap)
+    const bodyRule = normalizedStyleRules.find((r) => r.selector === 'body')
+    expect((bodyRule!.styles as Record<string, string>)['backgroundImage']).toBe(`url('images/bg$1.png')`)
+  })
+
   it('normalises a url() inside a custom-condition context (@media) and records the asset', () => {
     // Regression: background-image inside an @media block lives in a
     // per-context override bag, whose url() must be rewritten (else the asset
@@ -268,6 +381,7 @@ describe('buildAssetPlan — MIME types', () => {
   it('sweeps unreferenced uploadable assets but skips source companion files', () => {
     const fileMap = makeFileMap({
       'index.html': { bytes: txt('<html><body><h1>Home</h1></body></html>'), mimeType: 'text/html' },
+      'assets/hero.avif': { bytes: txt('avif') },
       'assets/logo.png': { bytes: MINIMAL_PNG },
       'assets/brand.woff2': { bytes: txt('font') },
       'assets/reel.mp4': { bytes: txt('video') },
@@ -286,11 +400,13 @@ describe('buildAssetPlan — MIME types', () => {
 
     expect(assets.map((a) => a.sourcePath).sort()).toEqual([
       'assets/brand.woff2',
+      'assets/hero.avif',
       'assets/logo.png',
       'assets/reel.mp4',
     ])
     expect(assets.map((a) => a.mimeType).sort()).toEqual([
       'font/woff2',
+      'image/avif',
       'image/png',
       'video/mp4',
     ])
@@ -357,5 +473,118 @@ describe('buildAssetPlan — anchor hrefs to HTML pages do not produce assets', 
     expect(assets[0]?.sourcePath).toBe('logo.png')
     expect(assets[0]?.mimeType).toBe('image/png')
     expect(assets.every((a) => a.sourcePath !== 'about.html')).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Unresolved references
+// ---------------------------------------------------------------------------
+
+describe('buildAssetPlan — references the archive cannot satisfy', () => {
+  it('matches a file whose stored name differs only in punctuation', () => {
+    // Real Webflow export: the file keeps `&`, `+`, and a space; the HTML
+    // written against it does not. Without the fallback the page imports with
+    // a broken image and nothing says why.
+    const stored = 'images/101-&Berlin-Office-Us+ Coworking.webp'
+    const referenced = 'images/101-Berlin-Office-Us-Coworking.webp'
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt(`<html><body><img src="${referenced}"></body></html>`), mimeType: 'text/html' },
+      [stored]: { bytes: MINIMAL_PNG, mimeType: 'image/webp' },
+    })
+    const src = new TextDecoder().decode(fileMap.files['index.html']!.bytes)
+    const { pagePlan } = makeHtmlPagePlan('index.html', src, fileMap)
+    const { normalizedPagePlans, assets, warnings } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const nodes = Object.values(normalizedPagePlans[0].nodeFragment.nodes)
+    const imageNode = nodes.find((n) => typeof n.props['src'] === 'string')
+    expect(imageNode?.props['src']).toBe(stored)
+    expect(assets.map((a) => a.sourcePath)).toEqual([stored])
+    expect(warnings).toHaveLength(0)
+  })
+
+  it('refuses to guess when two files differ only in punctuation', () => {
+    // Picking one would silently put the wrong image on the page.
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt('<html><body><img src="images/a-b.png"></body></html>'), mimeType: 'text/html' },
+      'images/a&b.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+      'images/a+b.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const src = new TextDecoder().decode(fileMap.files['index.html']!.bytes)
+    const { pagePlan } = makeHtmlPagePlan('index.html', src, fileMap)
+    const { normalizedPagePlans, warnings } = buildAssetPlan([pagePlan], [], fileMap)
+
+    const nodes = Object.values(normalizedPagePlans[0].nodeFragment.nodes)
+    const imageNode = nodes.find((n) => typeof n.props['src'] === 'string')
+    expect(imageNode?.props['src']).toBe('images/a-b.png')
+    expect(warnings.map((w) => w.kind)).toEqual(['unresolved-asset'])
+  })
+
+  it('warns once per missing image, however many pages reference it', () => {
+    const html = '<html><body><img src="images/gone.png"></body></html>'
+    const fileMap = makeFileMap({
+      'index.html': { bytes: txt(html), mimeType: 'text/html' },
+      'about.html': { bytes: txt(html), mimeType: 'text/html' },
+    })
+    const plans = ['index.html', 'about.html'].map(
+      (path) => makeHtmlPagePlan(path, new TextDecoder().decode(fileMap.files[path]!.bytes), fileMap).pagePlan,
+    )
+    const { warnings } = buildAssetPlan(plans, [], fileMap)
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]?.kind).toBe('unresolved-asset')
+    expect(warnings[0]?.path).toBe('images/gone.png')
+    expect(warnings[0]?.message).toContain('images/gone.png')
+  })
+
+  it('reports a missing CSS background image too', () => {
+    const css = '.hero{background-image:url("../images/missing.jpg")}'
+    const fileMap = makeFileMap({
+      'styles/site.css': { bytes: txt(css), mimeType: 'text/css' },
+    })
+    const parsed = cssToStyleRules(css)
+    const cssFileResults: CssFileResult[] = [
+      { cssPath: 'styles/site.css', rules: parsed.rules, assetRefs: parsed.assetRefs },
+    ]
+    const { warnings } = buildAssetPlan([], cssFileResults, fileMap)
+
+    expect(warnings.map((w) => w.path)).toEqual(['images/missing.jpg'])
+  })
+
+  it('stays quiet about links, routes, and scripts that are not in the archive', () => {
+    // An anchor to an extensionless route, a page that lives elsewhere, and a
+    // CDN script are all normal. Warning about them would bury the real
+    // missing images.
+    const fileMap = makeFileMap({
+      'index.html': {
+        bytes: txt(
+          '<html><body><a href="/contact">Contact</a><a href="missing-page.html">Gone</a><img src="logo.png"></body></html>',
+        ),
+        mimeType: 'text/html',
+      },
+      'logo.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const src = new TextDecoder().decode(fileMap.files['index.html']!.bytes)
+    const { pagePlan } = makeHtmlPagePlan('index.html', src, fileMap)
+    const { warnings } = buildAssetPlan([pagePlan], [], fileMap)
+
+    expect(warnings.filter((w) => w.kind === 'unresolved-asset')).toHaveLength(0)
+  })
+})
+
+
+describe('buildAssetPlan — native video poster', () => {
+  it('collects and normalises the poster along with a direct video URL', () => {
+    const html = '<video src="../media/clip.mp4" poster="../media/poster.png" controls></video>'
+    const fileMap = makeFileMap({
+      'pages/index.html': { bytes: txt(html) },
+      'media/clip.mp4': { bytes: txt('mp4'), mimeType: 'video/mp4' },
+      'media/poster.png': { bytes: MINIMAL_PNG, mimeType: 'image/png' },
+    })
+    const { pagePlan } = makeHtmlPagePlan('pages/index.html', html, fileMap)
+    const { normalizedPagePlans, assets } = buildAssetPlan([pagePlan], [], fileMap)
+    const video = Object.values(normalizedPagePlans[0].nodeFragment.nodes).find((node) => node.moduleId === 'base.video')!
+    expect(video.props.videoUrl).toBe('media/clip.mp4')
+    expect(video.props.poster).toBe('media/poster.png')
+    expect(assets.map((asset) => asset.sourcePath)).toContain('media/poster.png')
   })
 })

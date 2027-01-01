@@ -24,24 +24,24 @@ Every interactive control in `src/admin/` goes through one of these. Bare `<butt
 |--------------------|----------------------------------------------------------------------|------------------------------------------------------------|
 | `Button`           | **Every** action button                                              | `variant: 'ghost' \| 'secondary' \| 'primary' \| 'destructive'`, `size: 'micro' \| 'xs' \| 'sm' \| 'md' \| 'lg'`, `iconOnly`, `pressed`, `tooltip` |
 | `SplitButton`      | A primary action fused to a chevron that opens a dropdown of related actions (Publish ▾, Add Google font ▾). Composes `Button` + `ContextMenu`. | `label`, `onClick`, `menuItems`, `icon?`, `variant?`, `size?`, `busy?`, `disabled?` |
-| `Switch`           | Boolean toggle (on / off)                                            | `checked`, `onChange`, `disabled`                          |
-| `Checkbox`         | Boolean inside a list / form                                         | `checked`, `onChange`, `indeterminate`                     |
+| `Switch`           | Boolean toggle (on / off)                                            | `checked`, `onCheckedChange`, `disabled`, `switchSize`     |
+| `Checkbox`         | Boolean inside a list / form                                         | `checked`, `onCheckedChange`, `boxSize`                    |
 | `SegmentedControl` | A few mutually exclusive options shown inline; `value` can be `undefined` for an unset state where no segment appears pressed | `options`, `value`, `onChange`, `onClear?` (deselectable — clicking the active segment fires `onClear` and shows a hover close-icon overlay) |
 | `Tabs`             | Top-level tab navigation within a workspace. Compound component: `<Tabs value onChange>` → `<TabList ariaLabel>` → `<Tab value>` + `<TabPanel value>`. WAI-ARIA automatic-activation pattern; arrow keys move focus and change the active value simultaneously. | `value`, `onChange` on `<Tabs>`; `ariaLabel` on `<TabList>`; `value` on `<Tab>` / `<TabPanel>` |
-| `RangeTabs`        | Tabbed numeric range selectors (spacing scales, etc.)                | `ranges`, `value`, `onChange`                              |
+| `RangeTabs`        | Tabbed numeric range selectors (spacing scales, etc.)                | `options`, `value`, `onChange`, `ariaLabel`                |
 
 ### Form controls
 
 | Primitive          | When to use                                                          | Key props                                                  |
 |--------------------|----------------------------------------------------------------------|------------------------------------------------------------|
-| `Input`            | Single-line text input. Pill radius, transparent fill                | `value`, `onChange`, `placeholder`, `type`, `error`        |
+| `Input`            | Single-line text input. Pill radius, transparent fill                | `value`, `onChange`, `placeholder`, `type`, `invalid`      |
 | `Textarea`         | Multi-line text input (exported from same module as `Input`)         | `value`, `onChange`, `rows`                                |
 | `FormField`        | Label + description shell around a form control                      | `label`, `description`, `layout: 'stacked' \| 'inline-end' \| 'inline-start'`, `htmlFor` |
 | `Select`           | Dropdown selection of fixed options                                  | `options`, `value`, `onChange`                             |
 | `ColorInput`       | Color picker — swatch + hex input                                    | `value`, `onChange`                                        |
-| `DateTimePicker`   | Date / time inputs                                                   | `value`, `onChange`, `mode: 'date' \| 'datetime'`          |
-| `FileUpload`       | Drop-zone + browse                                                   | `onSelect`, `accept`, `multiple`                           |
-| `SearchBar`        | Search input with magnifier icon + clear affordance                  | `value`, `onChange`, `placeholder`                         |
+| `DateTimePicker`   | Confirm-based date + time picker panel                               | `value`, `onConfirm`, `onCancel`, `minDate`                |
+| `FileUpload`       | File picker — a `Button` trigger backed by a hidden `<input type="file">` | `buttonProps`, `children`, `onChange`, `accept`, `multiple` |
+| `SearchBar`        | Search input with magnifier icon + clear affordance                  | `value`, `onValueChange`, `placeholder`                    |
 | `FilterBar`        | Panel filter strip: filter chips + optional search bar + action slots | `items`, `value`, `onValueChange`, `search?`, `searchLeading?`, `searchTrailing?`, `inlineActions?`, `trailing?`, `groupLabel?` |
 
 ### Layout / structural
@@ -50,24 +50,26 @@ Every interactive control in `src/admin/` goes through one of these. Bare `<butt
 |--------------------|----------------------------------------------------------------------|------------------------------------------------------------|
 | `Stack`            | Small vertical / horizontal flex layouts, especially plugin admin UI  | `direction`, `gap`, `align`, `justify`, `wrap`, `height`   |
 | `Section`          | Collapsible titled section inside a panel (accordion)                | `title`, `children`, `defaultOpen`, `icon`, `meta`, `indicator`, `forceOpen`, `flush` |
-| `ControlRow`       | Label + control row in property panels                               | `label`, `description`, `children`                         |
+| `ControlRow`       | Label + control row in property panels                               | `propKey` (required), `label`, `layout`, `labelSuffix`, `labelAction`, `description`, `children` |
 | `Separator`        | Visual divider between sections                                      | `orientation: 'horizontal' \| 'vertical'`                  |
 | `Card`             | Token-backed panel surface for plugin/admin grouped content          | `padding`, `bordered`                                      |
-| `Widget`           | Borderless tile card on a darker parent (the dashboard pattern)      | `tint`, `title`, `children`                                |
+| `Widget`           | Borderless tile card on a darker parent (the dashboard pattern)      | `widgetId`, `title`, `tint`, `span`, `editing`, `loading`, `onMenuClick?` (kebab renders only when provided) |
 | `WidgetSkeleton`   | Loading placeholder for a dashboard widget slot                      | `widgetId`, `span`                                         |
 | `WidgetList`       | List layout for rows inside a widget                                 | `children`; `WidgetListRow` takes `primary`, `meta`        |
-| `EmptyState`       | Empty list / page placeholder                                        | `icon`, `title`, `description`, `actions`                  |
+| `EmptyState`       | Empty list / page placeholder                                        | `icon`, `title`, `description`, `action`                   |
+
+A page-level empty state (a workspace list, table or canvas with nothing in it) is always `<EmptyState variant="centered" icon={<XIcon size={28} />} title description />`, with an `action` when the user can fix it from there. The Media library's "No media yet" is the reference. Do not style a bare `<p>` or a bordered box for this. `variant="card"`, `compact` and `plain` are for small empties inside a panel or a section.
 
 ### Overlay / feedback
 
 | Primitive          | When to use                                                          | Key props                                                  |
 |--------------------|----------------------------------------------------------------------|------------------------------------------------------------|
 | `Alert`            | Inline non-blocking message in host/plugin admin UI                  | `tone: 'info' \| 'success' \| 'warning' \| 'danger'`, `title` |
-| `Dialog`           | Modal dialog with title + content                                    | `open`, `onClose`, `title`, `children`                     |
+| `Dialog`           | Modal dialog with title + content                                    | `open`, `onClose`, `title`, `children`, `footer`, `size`, `tone` |
 | `Tooltip`          | Hover hint — replaces `title=`; `CursorTooltip` anchors to a pointer | `content`, `side: 'top' \| 'bottom' \| 'left' \| 'right' \| 'auto'`, `children`; `CursorTooltip` takes `point` |
 | `Toast`            | Transient confirmation / error notification                          | Used via `pushToast({ kind, title, body, location? })`     |
 | `ContextMenu`      | Right-click and overflow (`…`) menus; searchable and nested menus use companion exports | `ariaLabel`, `onClose`, `children`; `x`/`y` (point) or `anchorRef` (anchor); `ContextMenuItem`, `ContextMenuSubmenu`, `MenuSearchHeader` |
-| `FloatingActionBar`| Multi-select bulk-action bar                                         | `selection`, `actions`                                     |
+| `FloatingActionBar`| Multi-select bulk-action bar                                         | `ariaLabel`, `label`, `children`, `onClose`, `open`        |
 | `ErrorBoundary`    | Component-level error containment                                    | `location: string`, `resetKeys?`, `children`               |
 
 ### Data / display
@@ -75,11 +77,12 @@ Every interactive control in `src/admin/` goes through one of these. Bare `<butt
 | Primitive                  | When to use                                                  | Key props                                                |
 |----------------------------|--------------------------------------------------------------|----------------------------------------------------------|
 | `DataTable`                | Token-backed table shell; caller owns rows, sorting, and selection | `density`, `wrapperClassName`; compose `DataTableHead`, `DataTableBody`, `DataTableRow`, `DataTableHeader`, `DataTableCell` |
-| `TagPill`                  | Compact tinted labels, selector chips, removable tag pills   | `label`, `active`, `muted`, `size: 'xs' \| 'sm'`, `monospace`, `leading` (ReactNode prefix slot), `colorKey`, `onClick`, `onRemove`, `onContextMenu`, `mainAriaLabel`, `removeAriaLabel`, `removeTooltip` |
+| `TagInput`                 | A short list of text tags: removable pills plus one field. Enter or comma adds, Backspace on an empty field removes the last | `value`, `onChange`, `ariaLabel`, `placeholder`, `disabled`, `normalize`, `validate` (returns why a tag is refused), `maxTags`, `suggestions` (tags in use, offered in a list with an optional `note`) |
+| `TagPill`                  | Compact tinted labels, selector chips, removable tag pills   | `label`, `active`, `muted`, `size: 'xs' \| 'sm'`, `monospace`, `leading` (ReactNode prefix slot), `colorKey`, `tone: 'success' \| 'warning' \| 'danger'` (a semantic state instead of the label's accent), `onClick`, `onRemove`, `onContextMenu`, `mainAriaLabel`, `removeAriaLabel`, `removeTooltip` |
 | `Heading`                  | Semantic h1-h6 using editor typography tokens                | `level`, `children`                                      |
 | `Text`                     | Body, muted, strong, or monospace text in host/plugin UI     | `variant`, `size`, `children`                            |
 | `Code`                     | Preformatted snippets or logs                                | `children`                                               |
-| `Image`                    | Image with built-in blurhash fallback                        | `src`, `blurhash`, `alt`, `width`, `height`              |
+| `Image`                    | Responsive image — builds `srcset` from asset variants       | `asset` *or* `src` + `variants`, `alt`, `sizes`, `width`, `height` |
 | `CanvasModulePlaceholder`  | Diagonal-stripe placeholder for empty modules on the canvas  | `label`                                                  |
 | `Kbd`                      | Single keyboard keycap. Use anywhere a key name appears as a hint. | `children`, `className`                             |
 | `ShortcutKeys`             | Full shortcut sequence ("⌘K", "Ctrl+Shift+P") — splits the label into individual `Kbd` spans. | `label`, `aria-hidden`, `className` |
@@ -95,7 +98,7 @@ Four named shapes cover nearly every loading region in the admin:
 | `SkeletonRows`  | Stack of N thin shimmer rows. For list-style sidebars (Data tables, Content collections), table rows, and compact item lists. | `count?` (default 6), `rowHeight?` (default 24), `className?`, `ariaLabel?` |
 | `SkeletonTree`  | Depth-aware placeholder tree: each row is indented and carries a chevron slot (branch rows), an icon square, and a varying-width label bar. Shimmer cascades top-to-bottom. Use for tree-of-nodes surfaces (Layers panel, Selectors tree) where flat rows would misrepresent the nested structure. | `count?` (default 10), `rowHeight?` (default 28), `className?`, `ariaLabel?` |
 
-Low-level escape hatches (use only when the three named shapes don't fit):
+Low-level escape hatches (use only when the four named shapes don't fit):
 
 | Primitive       | When to use                                                  | Key props                                    |
 |-----------------|--------------------------------------------------------------|----------------------------------------------|
@@ -150,7 +153,7 @@ import { SkeletonBlock, SkeletonCards, SkeletonRows, SkeletonTree, Skeleton } fr
 | One-off bar that doesn't fit any of the above         | `Skeleton`         |
 | Avatar / round image placeholder                      | `SkeletonCircle`   |
 
-**Accessibility:** The three named shapes forward `ariaLabel` → `aria-label` + `role="status"` on the wrapper. The underlying `<Skeleton>` span is `aria-hidden` by default (pure visual chrome). The **surrounding host** (`Widget`, `Dialog`, `AdminPageLayout`) is responsible for setting `aria-busy="true"` — don't duplicate that on the skeleton itself.
+**Accessibility:** The four named shapes forward `ariaLabel` → `aria-label` + `role="status"` on the wrapper. The underlying `<Skeleton>` span is `aria-hidden` by default (pure visual chrome). The **surrounding host** (`Widget`, `Dialog`, `AdminPageLayout`) is responsible for setting `aria-busy="true"` — don't duplicate that on the skeleton itself.
 
 **`AdminPageLayout loading` prop:** When the page-level layout receives `loading={true}`, it renders `<SkeletonCards>` automatically. Don't add a skeleton below `AdminPageLayout` for full-page loads.
 
@@ -182,12 +185,14 @@ import { Button } from '@ui/components/Button'
 
 ### Sizes
 
+Use the same size on adjacent controls. `Button` and `SegmentedControl` use `size`. `Input` and `Select` use `fieldSize`. All four share the `xs`, `sm`, and `md` height tokens and default to `md`. A segmented control's size includes its track border and padding. Pass `fullWidth` to distribute the options evenly across the track. Pair a `SearchBar` with `sm` controls.
+
 | Size    | Height | Use for                                                            |
 |---------|--------|--------------------------------------------------------------------|
 | `micro` | 18px   | Inline chips                                                       |
-| `xs`    | 26px   | Property panel rows                                                |
-| `sm`    | 28px   | **Default** — toolbar, dialogs                                     |
-| `md`    | 32px   | Primary CTAs in modals                                             |
+| `xs`    | 24px   | Property panel rows                                                |
+| `sm`    | 28px   | Compact forms and toolbars                                         |
+| `md`    | 32px   | **Default** for buttons and form fields                            |
 | `lg`    | 44px   | Touch targets, mobile                                              |
 
 ### Flags
@@ -201,6 +206,7 @@ import { Button } from '@ui/components/Button'
 | `menuItem`    | Style override for dropdown menu rows                               |
 | `navItem`     | Style override for top-level nav items                              |
 | `dangerHover` | Ghost buttons only: hover brightens the foreground without adding a background box — use for inline remove/close controls on tinted chips where a colored background would clash with the chip tint |
+| `busy`        | In-flight state for async actions: spinning loader + `aria-busy`, disables activation until the work settles. Icon-only buttons swap their icon for the spinner |
 | `tooltip`     | Wraps with `Tooltip` — works even when disabled. Auto-suppressed while `aria-expanded={true}` (open dropdown/menu) so the tooltip never overlays the open popup. |
 
 `type="button"` is the default — Button never accidentally submits a form. Pass `type="submit"` explicitly when needed.
@@ -215,16 +221,17 @@ Bordered transparent inputs with a pill radius (`--input-radius`). Focus adds an
 import { Input, Textarea } from '@ui/components/Input'
 
 <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Page title" />
-<Input type="number" value={price} onChange={...} numeric />
-<Input value={email} type="email" error={emailError} aria-invalid={Boolean(emailError)} />
+<Input type="number" value={price} onChange={...} />
+<Input value={email} type="email" invalid={Boolean(emailError)} />
 
 <Textarea value={body} onChange={...} rows={6} />
 ```
 
 Standard `<input>` props pass through. Notable additions:
 
-- `error` — when truthy, applies the danger border + sets `aria-invalid`.
-- `prefix` / `suffix` — render an icon or unit inline (e.g. `px`, `$`).
+- `invalid` — when true, applies the danger border + sets `aria-invalid`.
+- `prefix` / `unit` — render a string inside the field on the leading / trailing edge (e.g. `$`, `px`).
+- `numberSpinner` — on by default for `type="number"`: hides the native browser spinner and renders compact ▲/▼ buttons inside the trailing edge. Pass `false` to opt out.
 
 ---
 
@@ -233,11 +240,11 @@ Standard `<input>` props pass through. Notable additions:
 ```tsx
 import { Switch } from '@ui/components/Switch'
 
-<Switch checked={autoSave} onChange={setAutoSave} />
+<Switch checked={autoSave} onCheckedChange={setAutoSave} />
 <Switch checked={...} disabled />
 ```
 
-Renders an accessible toggle that announces its state. **Always** pair with a visible label (use `<ControlRow label="..."><Switch ... /></ControlRow>` or a sibling `<label>` with `htmlFor`).
+Renders an accessible toggle that announces its state. **Always** pair with a visible label (use `<ControlRow propKey="..." label="..."><Switch ... /></ControlRow>` or a sibling `<label>` with `htmlFor`).
 
 ---
 
@@ -308,16 +315,29 @@ Use `active` for selected/editing chips, `muted` when the label is informational
 ```tsx
 import { Dialog } from '@ui/components/Dialog'
 
-<Dialog open={open} onClose={onClose} title="Delete page?">
+<Dialog
+  open={open}
+  onClose={onClose}
+  title="Delete page?"
+  tone="danger"
+  footer={
+    <>
+      <Button variant="ghost" onClick={onClose}>Cancel</Button>
+      <Button variant="destructive" onClick={onConfirm}>Delete</Button>
+    </>
+  }
+>
   <p>Are you sure? This can't be undone.</p>
-  <Dialog.Actions>
-    <Button variant="ghost" onClick={onClose}>Cancel</Button>
-    <Button variant="destructive" onClick={onConfirm}>Delete</Button>
-  </Dialog.Actions>
 </Dialog>
 ```
 
+Action buttons go in the `footer` prop — there is no compound `Dialog.Actions` component. When `footer` is omitted, the footer row and its border are not rendered. `size` picks the width variant (`sm` 360px → `2xl` 820px, default `md`), and `tone="danger"` colours the eyebrow/header and swaps the role to `alertdialog`.
+
+Text in the body is styled by the dialog itself (size, colour, line height, spacing between paragraphs, brighter `<strong>`). Write a plain `<p>`; add a class only for text with another role, such as an error or a field's hint.
+
 `Dialog` traps focus, restores it on close, escape-closes, click-outside-closes (configurable). Modal by default. Replaces native `alert()` / `confirm()` (which are banned by `no-native-browser-dialogs.test.ts`).
+
+**Modal shells must bind Escape on `document`, not as a React `onKeyDown` on the dialog element.** React's delegated handler only fires while focus sits inside the dialog subtree, and a click on any non-focusable spot in a panel blurs to `<body>` — outside that subtree — leaving Escape silently dead while backdrop click still works. Pair it with `tabIndex={-1}` on the panel so such clicks land on the panel instead of `<body>` and the Tab trap holds.
 
 ---
 
@@ -332,6 +352,8 @@ import { Tooltip } from '@ui/components/Tooltip'
 ```
 
 Replaces native `title="..."` (gated by `no-native-title-tooltips.test.ts`). Works on disabled buttons because `mouseenter` fires on disabled `<button>` elements.
+
+Escape hides the tooltip but is **never consumed** — it keeps propagating to whatever surface owns the keystroke. Tooltips open on plain hover, so swallowing the key would kill Escape app-wide whenever the pointer happened to rest on a trigger.
 
 `Button` accepts a `tooltip` prop and wraps itself — prefer that over composing `<Tooltip><Button .../></Tooltip>` for buttons.
 
@@ -359,6 +381,21 @@ pushToast({
 Toasts auto-dismiss after a few seconds. Errors stay longer. Each kind picks the matching semantic token (`--success-*`, `--danger-*`, etc.).
 
 For inline page-level errors, prefer `role="alert"` content over a toast — toasts are for **transient** feedback.
+
+---
+
+## `Alert`
+
+Persistent inline notices use `Alert`. All four tones share the default button radius (`--input-radius`) and text size (`--text-s`). The background carries the tone.
+
+| Tone | Surface | Use |
+| --- | --- | --- |
+| `info` (default) | Neutral overlay | Context or instructions |
+| `success` | Green tint | A confirmed result or ready state |
+| `warning` | Amber tint | A consequence, limitation, or condition needing attention |
+| `danger` | Red tint | A failure or serious risk |
+
+Use `title` for an optional heading and `action` for a related control. Warning and danger default to `role="alert"`. Use `role="status"` for a previously recorded condition that can be announced politely. Keep component-local styling to placement.
 
 ---
 
@@ -392,7 +429,7 @@ import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from '@ui/componen
 ```tsx
 const triggerRef = useRef<HTMLButtonElement>(null)
 
-<Button ref={triggerRef} onClick={() => setOpen(true)}>…</Button>
+<Button ref={triggerRef} variant="ghost" onClick={() => setOpen(true)}>…</Button>
 {open && (
   <ContextMenu
     anchorRef={triggerRef}
@@ -413,7 +450,7 @@ const triggerRef = useRef<HTMLButtonElement>(null)
 
 **Dismiss handling.** Outside `mousedown` and `contextmenu` events (capture phase) dismiss the menu without cancelling the underlying event — the first outside click both closes the menu and reaches the clicked element. Dismiss listeners attach to the parent document **and every same-origin iframe document** (`collectSameOriginDocuments` in `src/ui/lib/sameOriginDocuments.ts`), so clicking inside the canvas's per-breakpoint iframes correctly dismisses open menus. `anchorRef` gates dismiss handling (clicks inside the anchor element don't close the menu) and provides the rect for auto-flip positioning. `triggerRef` is dismiss-gate only — use it when the trigger is an editable input that must stay focused while the menu is open (e.g. `ClassPicker`). Items use `ContextMenuItem`, separators use `ContextMenuSeparator`, and nested menus use `ContextMenuSubmenu`.
 
-**Submenus (`ContextMenuSubmenu`).** Opens a positioned flyout to the right of the trigger row (flips left when it doesn't fit). Hover or `ArrowRight` opens; `ArrowLeft` / `Escape` closes the submenu only (not the parent). Clicking a submenu item calls `onClose` to close the parent menu:
+**Submenus (`ContextMenuSubmenu`).** Opens a positioned flyout to the right of the trigger row (flips left when it doesn't fit). Hover or `ArrowRight` opens; `ArrowLeft` / `Escape` closes the submenu only (not the parent). For outside-click dismissal, the flyout belongs to its nearest `ContextMenu` even though it renders in `document.body`. Clicking a submenu item calls `onClose` to close the parent menu:
 
 ```tsx
 import { ContextMenu, ContextMenuItem, ContextMenuSubmenu } from '@ui/components/ContextMenu'
@@ -438,16 +475,18 @@ Layout primitives for property panels.
 
 `Section` is a collapsible accordion block. Each instance manages its own open/closed state via `defaultOpen` (the initial value). `forceOpen` overrides local state and keeps the section always open. The `flush` prop removes the section's own vertical padding so spacing comes entirely from the parent container's grid gap — used by the Properties panel (1px-gap card pattern). The `indicator` prop renders a small green dot next to the title to signal active state (e.g. properties are set in this section).
 
+`ControlRow` requires a `propKey` — it drives the `htmlFor`/`id` linkage between the label and the control (override with `inputId`). `label` is optional and falls back to `propKey`; pass `label=""` to suppress the label row entirely. `labelSuffix` holds inline metadata after the label (a unit, a validation error). `labelAction` holds one small row action at the end of the label row, hidden until the row is hovered or focused (the site editor's bind-to-data affordance goes here, never over the control).
+
 ```tsx
 import { Section } from '@ui/components/Section'
 import { ControlRow } from '@ui/components/ControlRow'
 
 <Section title="Spacing" defaultOpen>
-  <ControlRow label="Margin top">
-    <Input value={mt} onChange={setMt} suffix="px" />
+  <ControlRow propKey="marginTop" label="Margin top">
+    <Input value={mt} onChange={(e) => setMt(e.target.value)} unit="px" />
   </ControlRow>
-  <ControlRow label="Margin bottom">
-    <Input value={mb} onChange={setMb} suffix="px" />
+  <ControlRow propKey="marginBottom" label="Margin bottom">
+    <Input value={mb} onChange={(e) => setMb(e.target.value)} unit="px" />
   </ControlRow>
 </Section>
 
@@ -473,11 +512,13 @@ The borderless tile-card pattern used by the dashboard. Borderless on a darker p
 ```tsx
 import { Widget } from '@ui/components/Widget'
 
-<Widget tint="mint" title="VISITORS">
+<Widget widgetId="visitors" title="VISITORS" tint="mint" span={4} editing={editing}>
   <div>2 unique</div>
   <Sparkline data={...} tint="mint" />
 </Widget>
 ```
+
+`widgetId` identifies the card to the dashboard's DnD layer, `span` is the grid column span (1–12, forwarded as `data-span`), and `editing` is true while the dashboard is in customize mode (drag handle + hover ring become visible) — widget bodies receive it from the dashboard and pass it straight through.
 
 | `tint`    | Color           | Typical category                        |
 |-----------|-----------------|-----------------------------------------|
@@ -546,12 +587,7 @@ import { Kbd, ShortcutKeys } from '@ui/components/Kbd'
 
 `ShortcutKeys` is marked `aria-hidden="true"` by default because the surrounding element usually labels the action. Pass `aria-hidden={false}` (or `"false"`) when there is no other label.
 
-`splitShortcut` is also exported for cases where you only need the token array:
-
-```ts
-import { splitShortcut } from '@ui/components/Kbd'
-splitShortcut('⌘⇧P') // → ['⌘', '⇧', 'P']
-```
+The label-splitting logic ("⌘⇧P" → `['⌘', '⇧', 'P']`) lives in `splitShortcut.ts` inside the module — internal to `ShortcutKeys`, not exported from the barrel.
 
 ---
 
@@ -575,7 +611,7 @@ import { cn } from '@ui/cn'
 <button className={cn(styles.btn, isActive && styles.active, props.className)} />
 ```
 
-`cn` accepts strings, falsy values, and arrays. Returns a single string. 3 lines of source. **Do not** add `clsx`, `tailwind-merge`, `class-variance-authority`, or `@radix-ui/*`.
+`cn` accepts strings and falsy values (`false` / `null` / `undefined`, which are dropped). Returns a single string. 3 lines of source. **Do not** add `clsx`, `tailwind-merge`, `class-variance-authority`, or `@radix-ui/*`.
 
 ---
 

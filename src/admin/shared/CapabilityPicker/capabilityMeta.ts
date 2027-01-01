@@ -37,6 +37,14 @@ export const CAPABILITY_META: Record<CoreCapability, CapabilityMeta> = {
     label: 'Edit site styles',
     description: 'Modify CSS classes, style overrides, breakpoints, and framework tokens.',
   },
+  'site.branches.create': {
+    label: 'Create branches',
+    description: 'Fork a branch, and rename, delete, update, or share a preview link for the branches you created.',
+  },
+  'site.branches.manage': {
+    label: 'Manage branches',
+    description: 'Act on every branch, merge branches into main, and decline merge requests. Does not fork on its own.',
+  },
   'pages.edit': {
     label: 'Edit pages',
     description: 'Edit page metadata such as title, slug, and SEO fields.',
@@ -128,18 +136,30 @@ export const CAPABILITY_META: Record<CoreCapability, CapabilityMeta> = {
   },
   'roles.manage': {
     label: 'Manage roles',
-    description: 'Create, edit, and delete custom roles; assign capabilities to roles.',
+    description: 'Owner account only. Create, edit, and delete roles; assign capabilities to roles.',
   },
   'audit.read': {
     label: 'Read audit log',
     description: 'View the audit log and the Dashboard activity widget.',
+  },
+  'mail.manage': {
+    label: 'Manage email',
+    description: 'Open the Email workspace: edit email templates, send tests, and read the delivery activity. Connectors, the sender, and the password reset and invitation emails stay with the owner.',
+  },
+  'members.read': {
+    label: 'View members',
+    description: 'See the people who have an account on the published site, their tags and their activity.',
+  },
+  'members.manage': {
+    label: 'Manage members',
+    description: 'Invite, tag, suspend and delete site members, and change who can sign up.',
   },
   // ---------------------------------------------------------------------
   // Data workspace — split from `content.manage`
   // ---------------------------------------------------------------------
   'data.custom.tables.read': {
     label: 'Browse custom tables',
-    description: 'Open the Data workspace; browse user-created (custom) tables and their field schemas. Does not reveal the internal system tables.',
+    description: 'Open the Data workspace; browse user-created (custom) tables, their fields and their entries, without editing. A role limited to its own entries still reads only those. Does not reveal the internal system tables.',
   },
   'data.custom.tables.manage': {
     label: 'Manage custom tables',
@@ -147,7 +167,7 @@ export const CAPABILITY_META: Record<CoreCapability, CapabilityMeta> = {
   },
   'data.system.tables.read': {
     label: 'Browse system tables',
-    description: 'See and open the four built-in system tables (Posts, Pages, Components, Layouts) in the Data workspace.',
+    description: 'See and open the four built-in system tables (Posts, Pages, Components, Layouts) in the Data workspace and read their entries, drafts included, without editing. A role limited to its own entries still reads only those.',
   },
   'data.system.tables.manage': {
     label: 'Manage system-table custom fields',

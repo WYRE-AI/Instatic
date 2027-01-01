@@ -4,7 +4,7 @@
  * Typed authoring surface for the module-pack bootstrap (formerly an inline
  * template literal in `modulePackVm.ts`). Bundled to a single IIFE string by
  * `scripts/sync-plugin-bootstrap.ts` (committed artifact:
- * `../generated/modulePackBootstrap.ts`) and evaluated inside every module-pack
+ * `src/core/plugins/quickjs/generated/modulePackBootstrap.ts`) and evaluated inside every module-pack
  * QuickJS context after the pack's bundled source has attached its default
  * export to `globalThis.__module_pack`.
  *
@@ -69,13 +69,16 @@ globalThis.__initPack = function initPack(pluginId) {
     return {
       id: def.id,
       name: def.name,
-      description: def.description,
+      description: typeof def.description === 'string' ? def.description : undefined,
       category: def.category,
       version: def.version,
       defaults: def.defaults || {},
       schema: def.schema || {},
       canHaveChildren: !!def.canHaveChildren,
       htmlTag: typeof def.htmlTag === 'string' ? def.htmlTag : undefined,
+      // Passed through as authored; the host validates it and warns about
+      // anything it ignores (moduleAdapter.ts).
+      emittedClassNames: def.emittedClassNames,
       hasPreview: typeof def.preview === 'function',
       dependencies: deps,
       editorRuntime: editorRuntime,

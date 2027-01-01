@@ -1,3 +1,4 @@
+import type { DbClient } from './client'
 import type { Migration } from './runMigrations'
 
 /**
@@ -33,6 +34,103 @@ import type { Migration } from './runMigrations'
  * unified store as posts. The legacy "pages" and "page_versions" tables are
  * not part of this baseline.
  */
+/**
+ * `plugin_records.data_json` used to be bound as a JSON string, which the
+ * column stores as a string scalar: it reads back fine, but no `list` filter
+ * can see inside it. This unwraps every such row into the object it holds.
+ *
+ * It must be impossible for this to fail a boot, whatever the rows hold, so
+ * it is one plpgsql block that swallows every error:
+ *
+ *   1. Fast path, where the server has `pg_input_is_valid` (Postgres 16+):
+ *      one set-based UPDATE of the rows whose string is valid JSON. Run
+ *      through EXECUTE so older servers never parse the call. That function
+ *      only reports "soft" errors: a string nested tens of thousands of
+ *      levels deep still raises ("stack depth limit exceeded"), so the whole
+ *      UPDATE sits in its own exception block.
+ *   2. Row path, on servers without the function or when the fast path
+ *      raised: each remaining row is cast in its own exception block; a row
+ *      that cannot be cast is skipped and stays exactly as it is. The reader
+ *      (`readDataJson`) still understands a string row.
+ *
+ * No helper function is created, so no TEMP or CREATE privilege is needed.
+ * A migration of its own, so it never shares a transaction (and a table
+ * lock) with an ALTER TABLE. Only strings that begin an object are touched.
+ *
+ * Two things plpgsql cannot swallow are handled by the runner instead:
+ *
+ *   - A cancel. `exception when others` skips `query_canceled`, so a database
+ *     or role `statement_timeout` shorter than the rewrite would abort the
+ *     migration on every boot. The migration sets `noTimeouts`. A
+ *     `lock_timeout` raises a catchable error, but would leave rows behind
+ *     for no good reason, so it is switched off too.
+ *   - Silence. Whatever was swallowed, the migration is recorded as applied.
+ *     `leftover` counts the rows still stored as strings and the runner logs
+ *     it with the `[migrations]` prefix (the server's own WARNING goes to the
+ *     Postgres log; the driver does not hand notices to the application).
+ *
+ * Exported so the row path can be exercised on a newer server in tests.
+ */
+export const PLUGIN_RECORDS_JSON_REPAIR_SQL = `
+      do $repair$
+      declare
+        stored record;
+        fast_path_done boolean := false;
+        skipped integer := 0;
+      begin
+        if to_regprocedure('pg_input_is_valid(text, text)') is not null then
+          begin
+            execute $fast$
+              update plugin_records
+                 set data_json = (data_json #>> '{}')::jsonb
+               where jsonb_typeof(data_json) = 'string'
+                 and left(ltrim(data_json #>> '{}'), 1) = '{'
+                 and pg_input_is_valid(data_json #>> '{}', 'jsonb')
+            $fast$;
+            fast_path_done := true;
+          exception when others then
+            fast_path_done := false;
+          end;
+        end if;
+
+        if not fast_path_done then
+          for stored in
+            select id, data_json #>> '{}' as raw
+              from plugin_records
+             where jsonb_typeof(data_json) = 'string'
+               and left(ltrim(data_json #>> '{}'), 1) = '{'
+          loop
+            begin
+              update plugin_records set data_json = stored.raw::jsonb where id = stored.id;
+            exception when others then
+              skipped := skipped + 1;
+            end;
+          end loop;
+          if skipped > 0 then
+            raise warning 'plugin_records: % row(s) hold text that is not a JSON object and were left as they are', skipped;
+          end if;
+        end if;
+      exception when others then
+        raise warning 'plugin_records: the JSON repair did not run (%)', sqlerrm;
+      end
+      $repair$;
+`
+
+/**
+ * Rows the repair left as string scalars: text that is not a JSON object, or
+ * a row the repair could not cast. They still read (`readDataJson` parses a
+ * string holding an object) but no `list` filter matches them until the
+ * record is written again.
+ */
+async function pluginRecordsStillStoredAsText(tx: DbClient): Promise<string | null> {
+  const { rows } = await tx.unsafe<{ remaining: string | number }>(
+    `select count(*) as remaining from plugin_records where jsonb_typeof(data_json) = 'string'`,
+  )
+  const remaining = Number(rows[0]?.remaining ?? 0)
+  if (remaining === 0) return null
+  return `${remaining} plugin record(s) are still stored as text. They can be read where the text holds a JSON object, but list filters do not match them until each is saved again.`
+}
+
 export const pgMigrations: Migration[] = [
   {
     id: '001_baseline',
@@ -1154,6 +1252,1192 @@ export const pgMigrations: Migration[] = [
     sql: `
       update users set display_name = ''
        where trim(lower(display_name)) = trim(lower(email));
+    `,
+  },
+  {
+    // See migrations-sqlite.ts:025 — remove the forbidden Owner-only grant
+    // from every persisted non-Owner role on existing installations.
+    id: '025_remove_non_owner_role_management',
+    sql: `
+      update roles
+         set capabilities_json = capabilities_json - 'roles.manage',
+             updated_at = current_timestamp
+       where id <> 'owner'
+         and capabilities_json ? 'roles.manage';
+    `,
+  },
+  {
+    // Stable provenance for plugin-managed media. The mapping lets an
+    // integration converge on one media asset instead of creating a duplicate
+    // on every sync, and keeps replacements on the same asset id.
+    id: '026_plugin_media_sources',
+    sql: `
+      create table if not exists plugin_media_sources (
+        plugin_id text not null references installed_plugins(id) on delete cascade,
+        source_key text not null,
+        asset_id text not null references media_assets(id) on delete cascade,
+        source_version text,
+        content_hash text not null,
+        created_at timestamptz not null default current_timestamp,
+        updated_at timestamptz not null default current_timestamp,
+        primary key (plugin_id, source_key),
+        unique (asset_id)
+      );
+
+      create index if not exists plugin_media_sources_asset_idx
+        on plugin_media_sources (asset_id);
+    `,
+  },
+  {
+    // See migrations-sqlite.ts:026 — site branches. Same semantic effect:
+    // branch registry, `branch_id` + `logical_id` on the three branched
+    // tables backfilled to main, per-branch table-slug uniqueness, collab
+    // doc ids gaining a branch segment, and the base-hash + preview tables.
+    id: '027_site_branches',
+    sql: `
+      create table if not exists site_branches (
+        id text primary key,
+        name text not null,
+        base_branch_id text,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      insert into site_branches (id, name, base_branch_id)
+      values ('main', 'main', null)
+      on conflict (id) do nothing;
+
+      alter table site add column branch_id text not null default 'main';
+      alter table site add column logical_id text generated always as (
+        case when branch_id = 'main' then id else substr(id, length(branch_id) + 2) end
+      ) stored;
+
+      create unique index if not exists site_branch_idx
+        on site (branch_id);
+
+      alter table data_tables add column branch_id text not null default 'main';
+      alter table data_tables add column logical_id text generated always as (
+        case when branch_id = 'main' then id else substr(id, length(branch_id) + 2) end
+      ) stored;
+
+      create index if not exists data_tables_branch_idx
+        on data_tables (branch_id);
+
+      drop index if exists data_tables_slug_active_idx;
+
+      create unique index if not exists data_tables_branch_slug_active_idx
+        on data_tables (branch_id, slug)
+        where deleted_at is null;
+
+      alter table data_rows add column branch_id text not null default 'main';
+      alter table data_rows add column logical_id text generated always as (
+        case when branch_id = 'main' then id else substr(id, length(branch_id) + 2) end
+      ) stored;
+
+      create index if not exists data_rows_branch_idx
+        on data_rows (branch_id);
+
+      update collab_documents
+         set doc_id = 'site:main'
+       where doc_id = 'site:default';
+
+      update collab_documents
+         set doc_id = 'page:main:' || substr(doc_id, 6)
+       where doc_id like 'page:%'
+         and doc_id not like 'page:main:%';
+
+      update collab_documents
+         set doc_id = 'component:main:' || substr(doc_id, 11)
+       where doc_id like 'component:%'
+         and doc_id not like 'component:main:%';
+
+      update collab_documents
+         set doc_id = 'layout:main:' || substr(doc_id, 8)
+       where doc_id like 'layout:%'
+         and doc_id not like 'layout:main:%';
+
+      create table if not exists site_branch_bases (
+        branch_id text not null references site_branches(id) on delete cascade,
+        kind text not null,
+        logical_id text not null,
+        content_hash text not null,
+        content_json jsonb not null default '{}'::jsonb,
+        primary key (branch_id, kind, logical_id)
+      );
+
+      create table if not exists site_branch_previews (
+        id text primary key,
+        branch_id text not null references site_branches(id) on delete cascade,
+        token_hash text not null,
+        expires_at timestamptz,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null default now(),
+        revoked_at timestamptz
+      );
+
+      create unique index if not exists site_branch_previews_token_idx
+        on site_branch_previews (token_hash);
+
+      create index if not exists site_branch_previews_branch_idx
+        on site_branch_previews (branch_id);
+
+      update roles
+         set capabilities_json = capabilities_json || '["site.branches.create"]'::jsonb,
+             updated_at = current_timestamp
+       where id in ('owner', 'admin')
+         and not (capabilities_json ? 'site.branches.create');
+
+      update roles
+         set capabilities_json = capabilities_json || '["site.branches.manage"]'::jsonb,
+             updated_at = current_timestamp
+       where id in ('owner', 'admin')
+         and not (capabilities_json ? 'site.branches.manage');
+    `,
+  },
+  {
+    id: '028_site_branch_reviews',
+    sql: `
+      create table if not exists site_branch_merge_requests (
+        id text primary key,
+        branch_id text not null references site_branches(id) on delete cascade,
+        requested_by_user_id text references users(id) on delete set null,
+        note text not null default '',
+        content_hash text not null default '',
+        status text not null default 'open',
+        resolved_by_user_id text references users(id) on delete set null,
+        resolved_at timestamptz,
+        resolution_note text not null default '',
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create index if not exists site_branch_merge_requests_branch_idx
+        on site_branch_merge_requests (branch_id, status, created_at desc);
+
+      create unique index if not exists site_branch_merge_requests_open_idx
+        on site_branch_merge_requests (branch_id)
+        where status = 'open';
+
+      create table if not exists site_branch_review_comments (
+        id text primary key,
+        branch_id text not null references site_branches(id) on delete cascade,
+        request_id text references site_branch_merge_requests(id) on delete set null,
+        entity_key text not null default '',
+        author_user_id text references users(id) on delete set null,
+        body text not null,
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists site_branch_review_comments_branch_idx
+        on site_branch_review_comments (branch_id, created_at);
+    `,
+  },
+  {
+    id: '029_site_branch_merges',
+    sql: `
+      create table if not exists site_branch_merges (
+        id text primary key,
+        branch_id text not null references site_branches(id) on delete cascade,
+        direction text not null,
+        applied_by_user_id text references users(id) on delete set null,
+        change_count integer not null default 0,
+        entries_json jsonb not null default '[]',
+        undone_at timestamptz,
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists site_branch_merges_branch_idx
+        on site_branch_merges (branch_id, created_at desc);
+    `,
+  },
+  {
+    // SQLite-only data migration (see migrations-sqlite.ts): `timestamptz`
+    // columns already hold real timestamps, so there is nothing to rewrite.
+    id: '030_iso_timestamps',
+    sql: 'select 1',
+  },
+  {
+    // Which plugin created this table via `cms.content.tables.create` (null
+    // for user/import-created tables). The plugin host's `@own-created`
+    // contentAccess marker resolves against this column, so a plugin keeps
+    // access to tables it created at runtime — durable across restarts and
+    // admin-side slug renames. Nullable, no default: purely additive.
+    id: '031_data_tables_created_by_plugin',
+    sql: `
+      alter table data_tables add column created_by_plugin_id text;
+    `,
+  },
+  {
+    // Outgoing mail. `mail_connectors` are the accounts the server can send
+    // through (SMTP, Amazon SES); each secret is encrypted with the master
+    // key. `mail_settings` is one row: which connector sends, and as whom.
+    // `mail_templates` holds only the templates an owner has edited; the
+    // defaults live in code. `mail_outbox` is the delivery log; `body_text`
+    // is filled only in development, where mail is captured instead of
+    // sent, because bodies carry live sign-in and reset links.
+    id: '032_mail',
+    sql: `
+      create table if not exists mail_connectors (
+        id text primary key,
+        kind text not null,
+        label text not null,
+        config_json jsonb not null default '{}',
+        secret_ciphertext bytea,
+        secret_iv bytea,
+        key_fingerprint text,
+        last_used_at timestamptz,
+        last_error text,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create table if not exists mail_settings (
+        id text primary key,
+        default_connector_id text references mail_connectors(id) on delete set null,
+        from_address text not null default '',
+        from_name text not null default '',
+        reply_to text not null default '',
+        updated_by_user_id text references users(id) on delete set null,
+        updated_at timestamptz not null default now()
+      );
+
+      create table if not exists mail_templates (
+        template_key text primary key,
+        subject text not null,
+        body_markdown text not null,
+        updated_by_user_id text references users(id) on delete set null,
+        updated_at timestamptz not null default now()
+      );
+
+      create table if not exists mail_outbox (
+        id text primary key,
+        kind text not null,
+        to_address text not null,
+        subject text not null,
+        status text not null,
+        connector_id text,
+        connector_label text,
+        error text,
+        body_text text,
+        provider_message_id text,
+        duration_ms integer,
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists mail_outbox_created_idx
+        on mail_outbox (created_at desc);
+
+      update roles
+         set capabilities_json = capabilities_json || '["mail.manage"]'::jsonb,
+             updated_at = now()
+       where id in ('owner', 'admin')
+         and not (capabilities_json ? 'mail.manage');
+    `,
+  },
+  {
+    // Site members: people who sign up and log in on the published site,
+    // kept fully apart from admin `users`. Sessions and tokens store only
+    // hashes. `member_tags` is keyed (member, tag, source) so a tag granted
+    // by a plugin and the same tag granted by hand are separate rows.
+    // `member_settings` is one installation-wide row, deliberately outside
+    // the branched, exported site document. `data_tables.access_json` holds
+    // a table's access rule for its entry routes (null = anyone).
+    id: '033_members',
+    sql: `
+      create table if not exists members (
+        id text primary key,
+        email text not null,
+        email_normalized text not null,
+        password_hash text,
+        status text not null default 'active',
+        email_verified_at timestamptz,
+        profile_json jsonb not null default '{}',
+        last_login_at timestamptz,
+        deleted_at timestamptz,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create unique index if not exists members_email_active_idx
+        on members (email_normalized) where deleted_at is null;
+
+      create table if not exists member_sessions (
+        id_hash text primary key,
+        member_id text not null references members(id) on delete cascade,
+        ip_address text,
+        user_agent text,
+        created_at timestamptz not null default now(),
+        last_seen_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        revoked_at timestamptz
+      );
+
+      create index if not exists member_sessions_member_idx
+        on member_sessions (member_id);
+
+      create table if not exists member_tokens (
+        id_hash text primary key,
+        member_id text not null references members(id) on delete cascade,
+        kind text not null,
+        payload_json jsonb not null default '{}',
+        created_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        used_at timestamptz
+      );
+
+      create index if not exists member_tokens_member_kind_idx
+        on member_tokens (member_id, kind);
+
+      create table if not exists member_tags (
+        member_id text not null references members(id) on delete cascade,
+        tag text not null,
+        source text not null,
+        expires_at timestamptz,
+        created_at timestamptz not null default now(),
+        primary key (member_id, tag, source)
+      );
+
+      create index if not exists member_tags_tag_idx
+        on member_tags (tag);
+
+      create table if not exists member_events (
+        id text primary key,
+        member_id text references members(id) on delete set null,
+        kind text not null,
+        ip_address text,
+        user_agent text,
+        metadata_json jsonb not null default '{}',
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists member_events_member_idx
+        on member_events (member_id, created_at desc);
+
+      create table if not exists member_settings (
+        id text primary key,
+        signup_mode text not null default 'closed',
+        profile_fields_json jsonb not null default '[]',
+        pages_json jsonb not null default '{}',
+        updated_at timestamptz not null default now()
+      );
+
+      alter table data_tables add column access_json jsonb;
+
+      -- The capability-less admin role was called "Member", which now reads
+      -- as a site member. Relabel it, unless an owner already renamed it.
+      update roles
+         set name = 'No access',
+             description = 'An admin account that can sign in but do nothing. Not a site member: those sign in on the published site.'
+       where id = 'member'
+         and name = 'Member'
+         and description = 'Public-facing member account — no admin access by default.';
+
+      update roles
+         set capabilities_json = capabilities_json || '["members.read"]'::jsonb,
+             updated_at = now()
+       where id in ('owner', 'admin')
+         and not (capabilities_json ? 'members.read');
+
+      update roles
+         set capabilities_json = capabilities_json || '["members.manage"]'::jsonb,
+             updated_at = now()
+       where id in ('owner', 'admin')
+         and not (capabilities_json ? 'members.manage');
+    `,
+  },
+  {
+    // Outgoing email waits here until a connector takes it. A row holds the
+    // template key and the values to fill it with, encrypted, because the
+    // values carry live sign-in links; it is deleted once the email is sent
+    // or given up on. `lane` 0 is the core's own mail, which always goes
+    // before a plugin's. `deliver_before` is the moment after which sending
+    // would be pointless (the link in it has expired). `mail_outbox` gains
+    // the attempt count and the time of the next try, so the activity log
+    // can say a message is waiting. `mail_connectors.delivery_paused_at` is
+    // set while a connector refuses the account itself (a wrong key or
+    // password): queued email is then held, and one email at a time is let
+    // through as a probe, until one gets through. `accepted_at` marks a row
+    // whose email the provider has taken: such a row is never sent again,
+    // even if recording the outcome and deleting the row failed.
+    id: '034_mail_queue',
+    sql: `
+      create table if not exists mail_queue (
+        id text primary key,
+        outbox_id text not null,
+        kind text not null,
+        to_address text not null,
+        source text not null default 'core',
+        reference text,
+        lane integer not null default 0,
+        payload_ciphertext bytea not null,
+        payload_iv bytea not null,
+        attempts integer not null default 0,
+        next_attempt_at timestamptz not null,
+        deliver_before timestamptz not null,
+        claimed_at timestamptz,
+        accepted_at timestamptz,
+        suspect_at timestamptz,
+        last_error text,
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists mail_queue_due_idx
+        on mail_queue (lane, next_attempt_at);
+
+      create index if not exists mail_queue_source_idx
+        on mail_queue (source);
+
+      alter table mail_outbox add column attempts integer not null default 0;
+      alter table mail_outbox add column next_attempt_at timestamptz;
+      alter table mail_outbox add column source text not null default 'core';
+
+      alter table mail_connectors add column delivery_paused_at timestamptz;
+    `,
+  },
+  {
+    // Email a plugin asks for. `mail_counters` holds the two limits as rows
+    // that are raised by one conditional UPDATE, so no two concurrent sends,
+    // on one server or several, can both take the last place: `to:<address>`
+    // counts a plugin's emails to one recipient in one clock hour (`bucket`),
+    // and `backlog` counts how many of a plugin's emails are waiting.
+    // `mail_queue.member_id` remembers that the sender named a site member
+    // rather than an address, so the outcome can be reported without ever
+    // handing the member's address back. `mail_outbox.source_label` is the
+    // sending plugin's name at the time, so the log still says who sent an
+    // email after that plugin is gone. `installed_plugins.install_id` is a
+    // random id given to an install when it first sends email, stamped on
+    // each email it queues (`mail_queue.install_id`): what became of an email
+    // is told only to the install that queued it, never to a later install of
+    // the same plugin id.
+    id: '035_plugin_mail',
+    sql: `
+      create table if not exists mail_counters (
+        source text not null,
+        scope text not null,
+        bucket text not null default '',
+        count integer not null default 0,
+        primary key (source, scope, bucket)
+      );
+
+      alter table mail_queue add column member_id text;
+
+      alter table mail_outbox add column source_label text;
+
+      alter table installed_plugins add column install_id text;
+
+      alter table mail_queue add column install_id text;
+    `,
+  },
+  {
+    // Unwrap plugin record data that was stored as a JSON string scalar.
+    // SQLite has no such rows (JSON is text there), so its twin is a no-op.
+    id: '036_plugin_records_json_repair',
+    sql: PLUGIN_RECORDS_JSON_REPAIR_SQL,
+    noTimeouts: true,
+    leftover: pluginRecordsStillStoredAsText,
+  },
+  {
+    // Plugin storage: an optional unique key per record (derived from the
+    // resource's declared uniqueField) and a version counter for conditional
+    // updates. Schema only. NULL keys are distinct in a unique index on both
+    // dialects, so existing rows and resources without a uniqueField are
+    // unaffected.
+    id: '037_plugin_record_keys',
+    sql: `
+      alter table plugin_records add column unique_key text;
+
+      alter table plugin_records add column version integer not null default 0;
+
+      create unique index if not exists plugin_records_unique_key_idx
+        on plugin_records (plugin_id, resource_id, unique_key);
+    `,
+  },
+  {
+    // Sign-in for apps: a site member approves an app (Instatic Desktop, a
+    // premium plugin) and the app gets tokens that say who the member is.
+    // Separate from the MCP OAuth tables on purpose: those belong to admin
+    // users, and a member token must never be usable as an admin token.
+    id: '038_member_apps',
+    sql: `
+      create table if not exists member_apps (
+        id text primary key,
+        name text not null,
+        redirect_uris_json jsonb not null default '[]',
+        scopes_json jsonb not null default '[]',
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null default now(),
+        deleted_at timestamptz
+      );
+
+      -- An authorization request waiting for the member's answer on the
+      -- owner's approval page. Short-lived; answered at most once, and only
+      -- from the browser that opened it (browser_hash is that browser's
+      -- marker cookie, hashed).
+      create table if not exists member_app_requests (
+        id_hash text primary key,
+        app_id text not null references member_apps(id) on delete cascade,
+        browser_hash text not null,
+        redirect_uri text not null,
+        code_challenge text not null,
+        scope text not null,
+        resource text not null,
+        state text,
+        created_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        decided_at timestamptz
+      );
+
+      -- One approval of one app by one member. Every code and token hangs
+      -- off it, so revoking the grant ends them all.
+      create table if not exists member_app_grants (
+        id text primary key,
+        member_id text not null references members(id) on delete cascade,
+        app_id text not null references member_apps(id) on delete cascade,
+        scope text not null,
+        created_at timestamptz not null default now(),
+        last_used_at timestamptz,
+        expires_at timestamptz not null,
+        revoked_at timestamptz
+      );
+
+      create index if not exists member_app_grants_member_idx
+        on member_app_grants (member_id);
+
+      create table if not exists member_app_codes (
+        code_hash text primary key,
+        grant_id text not null references member_app_grants(id) on delete cascade,
+        app_id text not null references member_apps(id) on delete cascade,
+        redirect_uri text not null,
+        code_challenge text not null,
+        scope text not null,
+        resource text not null,
+        expires_at timestamptz not null,
+        consumed_at timestamptz
+      );
+
+      create table if not exists member_app_tokens (
+        id text primary key,
+        grant_id text not null references member_app_grants(id) on delete cascade,
+        app_id text not null references member_apps(id) on delete cascade,
+        kind text not null,
+        token_hash text not null unique,
+        scope text not null,
+        resource text not null,
+        created_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        revoked_at timestamptz
+      );
+
+      create index if not exists member_app_tokens_grant_idx
+        on member_app_tokens (grant_id);
+    `,
+  },
+  {
+    id: '039_member_app_devices',
+    sql: `
+      -- The device an app runs on: the thumbprint of a key the app keeps and
+      -- proves it holds on every refresh, and the name the app gave it.
+      alter table member_app_requests add column if not exists device_jkt text;
+      alter table member_app_requests add column if not exists device_name text;
+      alter table member_app_grants add column if not exists device_jkt text;
+      alter table member_app_grants add column if not exists device_name text;
+    `,
+  },
+  {
+    // Site Import reuses media the library already holds instead of
+    // uploading a second copy on every re-import. The hash is the SHA-256 of
+    // the bytes the server received for the upload (before SVG sanitising),
+    // so the importer can compare it with the file it is about to send.
+    // Rows uploaded before this migration have none and are never matched.
+    id: '040_media_content_hash',
+    sql: `
+      alter table media_assets add column if not exists content_hash text;
+
+      create index if not exists media_assets_content_hash_idx
+        on media_assets (content_hash);
+    `,
+  },
+  {
+    id: '041_service_accounts',
+    sql: `
+      create table service_accounts (
+        id text primary key references users(id),
+        owner_id text not null references users(id),
+        label text not null,
+        capabilities_json jsonb not null,
+        expires_at text not null,
+        revoked_at text,
+        token_hash text unique,
+        code_hash text unique,
+        code_challenge text,
+        code_expires_at text
+      );
+      create index service_accounts_owner_idx on service_accounts(owner_id);
+    `,
+  },
+  {
+    id: '042_service_account_step_up',
+    sql: `
+      alter table service_accounts add column pending_step_up_expires_at text;
+      alter table service_accounts add column token_step_up_expires_at text;
+    `,
+  },
+  {
+    id: '043_service_account_activity',
+    sql: `
+      create table service_account_activity (
+        id text primary key,
+        account_id text not null references service_accounts(id) on delete cascade,
+        title text not null,
+        scope text,
+        http_status integer not null,
+        occurred_at text not null
+      );
+      create index service_account_activity_account_idx on service_account_activity(account_id, occurred_at desc, id);
+    `,
+  },
+  {
+    id: '044_service_account_capability_arrays',
+    sql: `
+      update service_accounts
+         set capabilities_json = (capabilities_json #>> '{}')::jsonb
+       where jsonb_typeof(capabilities_json) = 'string';
+    `,
+  },
+  {
+    id: '045_member_app_pairing',
+    sql: `
+      create table if not exists member_app_pairs (
+        request_hash text primary key references member_app_requests(id_hash) on delete cascade,
+        device_hash text unique not null,
+        display_code text not null,
+        email_hash text,
+        email_member_id text references members(id) on delete cascade,
+        email_address text,
+        decision text
+      );
+    `,
+  },
+  {
+    id: '046_disabled_mail_templates',
+    sql: `
+      create table disabled_mail_templates (
+        template_key text primary key
+      );
+    `,
+  },
+  {
+    // Each full publish prunes the site snapshots no active page version
+    // references. Deleting one sets `site_snapshot_id` to null on the older
+    // version rows that pointed at it (`on delete set null`); without this
+    // index every deleted snapshot scanned the whole versions table.
+    id: '047_data_row_versions_site_snapshot_idx',
+    sql: `
+      create index if not exists data_row_versions_site_snapshot_idx
+        on data_row_versions (site_snapshot_id);
+    `,
+  },
+  {
+    id: '048_page_trees',
+    sql: `
+      create table if not exists page_trees (
+        hash text primary key,
+        tree_json jsonb not null,
+        created_at timestamptz not null default now()
+      );
+
+      alter table data_row_versions
+        add column if not exists page_tree_hash text references page_trees(hash);
+    `,
+  },
+  {
+    id: '049_user_password_resets',
+    sql: `
+      create table if not exists user_password_resets (
+        id_hash text primary key,
+        user_id text not null references users(id) on delete cascade,
+        created_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        used_at timestamptz
+      );
+
+      create index if not exists user_password_resets_user_idx
+        on user_password_resets (user_id);
+    `,
+  },
+  {
+    // Private files submitted with a row (form uploads). The bytes live in
+    // `data_attachments`, owned by a logical row; `data_row_attachments`
+    // links them to each branch copy of that row. The trigger removes the
+    // bytes once the last copy of the owning row is gone.
+    id: '050_private_row_attachments',
+    sql: `
+      create table if not exists data_attachments (
+        id text primary key,
+        owner_row_id text not null,
+        name text not null,
+        filename text not null,
+        mime_type text not null,
+        size_bytes integer not null,
+        content_bytes bytea not null
+      );
+      create index if not exists data_attachments_owner_idx on data_attachments (owner_row_id);
+      create table if not exists data_row_attachments (
+        row_id text not null references data_rows(id) on delete cascade,
+        attachment_id text not null references data_attachments(id),
+        primary key (row_id, attachment_id)
+      );
+      create index if not exists data_row_attachments_file_idx on data_row_attachments (attachment_id);
+
+      create or replace function delete_owned_attachments() returns trigger language plpgsql as $$
+      begin
+        delete from data_attachments where owner_row_id = old.logical_id
+          and not exists (select 1 from data_rows where logical_id = old.logical_id);
+        return old;
+      end;
+      $$;
+      drop trigger if exists delete_owned_attachments on data_rows;
+      create constraint trigger delete_owned_attachments after delete on data_rows
+        deferrable initially deferred for each row execute function delete_owned_attachments();
+    `,
+  },
+  {
+    id: '051_admin_user_invitations',
+    sql: `
+      alter table users add column if not exists invitation_hash text;
+      alter table users add column if not exists invitation_expires_at timestamptz;
+      create unique index if not exists users_invitation_hash_idx
+        on users (invitation_hash) where invitation_hash is not null;
+    `,
+  },
+  {
+    // Which form upload storage warning the owner was last emailed, so a
+    // warning is sent once per crossing and not again after a restart.
+    id: '052_form_upload_storage_alert',
+    sql: `
+      create table if not exists form_upload_storage_alert (
+        id text primary key,
+        level text not null,
+        updated_at timestamptz not null
+      );
+    `,
+  },
+  {
+    // `if not exists`: sites that ran a pre-release build of this feature
+    // already have the table under an older migration id.
+    id: '053_plugin_member_sign_in_requests',
+    sql: `
+      create table if not exists plugin_member_sign_in_requests (
+        plugin_id text not null references installed_plugins(id) on delete cascade,
+        member_id text not null references members(id) on delete cascade,
+        reference text not null,
+        primary key (plugin_id, member_id, reference)
+      );
+    `,
+  },
+  {
+    // Broadcasts and automations: email a site sends to its members.
+    //
+    // `mail_templates` gains the canvas design an owner may build instead of
+    // writing Markdown (`format` = 'text' | 'design'). `campaigns_json` holds
+    // what only this kind of email needs: the postal address, its own sender,
+    // quiet hours, the site's time zone.
+    //
+    // `mail_deliveries` is one row per member per email, and is what makes a
+    // send survive a restart without mailing anyone twice: the two partial
+    // unique indexes allow one row per member for a broadcast, and one for
+    // each email step of an automation. A row's `send_at` is the member's own
+    // time when the timing is smart.
+    //
+    // `mail_preferences` is a member's answer about receiving such email, with
+    // where and in what words they gave it. No row means they were never
+    // asked. `mail_suppressions` holds addresses that bounced for good or
+    // complained, as a hash, so it outlives the member. `member_activity_hours`
+    // is at most one row per member per clock hour and is pruned: it is what
+    // smart timing learns from.
+    id: '054_email_broadcasts',
+    sql: `
+      alter table mail_templates add column if not exists format text not null default 'text';
+      alter table mail_templates add column if not exists preheader text not null default '';
+      alter table mail_templates add column if not exists design_json jsonb;
+
+      alter table mail_settings add column if not exists campaigns_json jsonb;
+
+      create table if not exists mail_broadcasts (
+        id text primary key,
+        name text not null,
+        status text not null default 'draft',
+        content_json jsonb not null,
+        audience_json jsonb not null,
+        timing_json jsonb not null,
+        revision integer not null default 1,
+        send_at timestamptz,
+        started_at timestamptz,
+        prepared_at timestamptz,
+        resumed_at timestamptz,
+        finished_at timestamptz,
+        last_error text,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null,
+        updated_at timestamptz not null
+      );
+
+      create index if not exists mail_broadcasts_status_idx
+        on mail_broadcasts (status, send_at);
+
+      create table if not exists mail_automations (
+        id text primary key,
+        name text not null,
+        status text not null default 'draft',
+        trigger_json jsonb not null,
+        audience_json jsonb not null,
+        steps_json jsonb not null,
+        exit_tag text,
+        purpose text not null default 'marketing',
+        include_existing boolean not null default false,
+        revision integer not null default 1,
+        activated_at timestamptz,
+        last_error text,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null,
+        updated_at timestamptz not null
+      );
+
+      create table if not exists mail_automation_runs (
+        id text primary key,
+        automation_id text not null references mail_automations(id) on delete cascade,
+        member_id text not null references members(id) on delete cascade,
+        status text not null default 'active',
+        step_id text,
+        next_at timestamptz not null,
+        exit_reason text,
+        created_at timestamptz not null,
+        updated_at timestamptz not null
+      );
+
+      create unique index if not exists mail_automation_runs_member_idx
+        on mail_automation_runs (automation_id, member_id);
+      create index if not exists mail_automation_runs_due_idx
+        on mail_automation_runs (status, next_at);
+
+      create table if not exists mail_deliveries (
+        id text primary key,
+        broadcast_id text references mail_broadcasts(id) on delete cascade,
+        automation_id text references mail_automations(id) on delete cascade,
+        step_id text,
+        member_id text not null references members(id) on delete cascade,
+        status text not null default 'pending',
+        reason text,
+        tier text not null default 'fixed',
+        send_at timestamptz not null,
+        sent_at timestamptz,
+        clicked_at timestamptz,
+        bounced_at timestamptz,
+        complained_at timestamptz,
+        unsubscribed_at timestamptz,
+        returned_at timestamptz,
+        provider_message_id text,
+        address_hash text,
+        created_at timestamptz not null
+      );
+
+      create unique index if not exists mail_deliveries_broadcast_member_idx
+        on mail_deliveries (broadcast_id, member_id) where broadcast_id is not null;
+      create unique index if not exists mail_deliveries_step_member_idx
+        on mail_deliveries (automation_id, step_id, member_id) where automation_id is not null;
+      create index if not exists mail_deliveries_due_idx
+        on mail_deliveries (status, send_at);
+      create index if not exists mail_deliveries_member_idx
+        on mail_deliveries (member_id, sent_at);
+      create index if not exists mail_deliveries_provider_idx
+        on mail_deliveries (provider_message_id) where provider_message_id is not null;
+
+      create table if not exists mail_designs (
+        id text primary key,
+        name text not null,
+        purpose text not null,
+        design_json jsonb not null,
+        created_by_user_id text references users(id) on delete set null,
+        created_at timestamptz not null
+      );
+
+      create table if not exists mail_links (
+        id text primary key,
+        owner_key text not null,
+        url text not null,
+        created_at timestamptz not null
+      );
+
+      create unique index if not exists mail_links_owner_url_idx
+        on mail_links (owner_key, url);
+
+      create table if not exists mail_link_clicks (
+        link_id text not null references mail_links(id) on delete cascade,
+        delivery_id text not null references mail_deliveries(id) on delete cascade,
+        clicked_at timestamptz not null,
+        primary key (link_id, delivery_id)
+      );
+
+      create index if not exists mail_link_clicks_delivery_idx
+        on mail_link_clicks (delivery_id);
+
+      create table if not exists mail_preferences (
+        member_id text primary key references members(id) on delete cascade,
+        status text not null,
+        source text not null,
+        wording text,
+        changed_at timestamptz not null
+      );
+
+      create table if not exists mail_suppressions (
+        address_hash text primary key,
+        member_id text references members(id) on delete set null,
+        reason text not null,
+        created_at timestamptz not null
+      );
+
+      create index if not exists mail_suppressions_member_idx
+        on mail_suppressions (member_id);
+
+      create table if not exists member_activity_hours (
+        member_id text not null references members(id) on delete cascade,
+        hour_at timestamptz not null,
+        weight real not null default 1,
+        primary key (member_id, hour_at)
+      );
+
+      create index if not exists member_activity_hours_at_idx
+        on member_activity_hours (hour_at);
+
+      -- Sign-ins already on record: smart timing knows something from the first day.
+      insert into member_activity_hours (member_id, hour_at, weight)
+      select distinct member_id, date_trunc('hour', created_at, 'UTC'), 1
+        from member_events
+       where kind in ('login', 'verified') and member_id in (select id from members where deleted_at is null)
+      on conflict do nothing;
+    `,
+  },
+  {
+    // Totals per campaign and step, and emails per hour, kept by triggers so
+    // that no way of changing a delivery can leave them wrong. Also: how fast
+    // each connector may send, and provider reports that came before the
+    // email they are about was on record.
+    id: '055_email_sending_scale',
+    sql: `
+      alter table mail_connectors add column if not exists emails_per_second integer;
+
+      create index if not exists mail_outbox_source_idx
+        on mail_outbox (source, created_at, id);
+
+      create table if not exists mail_delivery_totals (
+        campaign_id text not null,
+        step_id text not null default '',
+        recipients integer not null default 0,
+        waiting integer not null default 0,
+        sent integer not null default 0,
+        failed integer not null default 0,
+        skipped integer not null default 0,
+        clicked integer not null default 0,
+        bounced integer not null default 0,
+        complained integer not null default 0,
+        unsubscribed integer not null default 0,
+        problems integer not null default 0,
+        primary key (campaign_id, step_id)
+      );
+
+      create table if not exists mail_delivery_hours (
+        sent_hour text not null,
+        clicked_hour text not null default '',
+        broadcasts integer not null default 0,
+        automations integer not null default 0,
+        primary key (sent_hour, clicked_hour)
+      );
+
+      create table if not exists mail_provider_reports (
+        connector_id text not null,
+        provider_message_id text not null,
+        what text not null,
+        received_at timestamptz not null,
+        primary key (connector_id, provider_message_id, what)
+      );
+
+      create index if not exists mail_provider_reports_message_idx
+        on mail_provider_reports (provider_message_id);
+      create index if not exists mail_provider_reports_received_idx
+        on mail_provider_reports (received_at);
+
+      insert into mail_delivery_totals (campaign_id, step_id, recipients, waiting, sent, failed, skipped, clicked, bounced, complained, unsubscribed, problems)
+      select coalesce(broadcast_id, automation_id), coalesce(step_id, ''),
+             count(*),
+             sum(case when status in ('pending', 'queued') then 1 else 0 end),
+             sum(case when status = 'sent' then 1 else 0 end),
+             sum(case when status = 'failed' then 1 else 0 end),
+             sum(case when status = 'skipped' then 1 else 0 end),
+             sum(case when clicked_at is not null then 1 else 0 end),
+             sum(case when bounced_at is not null then 1 else 0 end),
+             sum(case when complained_at is not null then 1 else 0 end),
+             sum(case when unsubscribed_at is not null then 1 else 0 end),
+             sum(case when (status in ('failed', 'skipped') or bounced_at is not null or complained_at is not null) then 1 else 0 end)
+        from mail_deliveries group by 1, 2;
+      insert into mail_delivery_hours (sent_hour, clicked_hour, broadcasts, automations)
+      select to_char(sent_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24'), coalesce(to_char(clicked_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24'), ''),
+             sum(case when broadcast_id is null then 0 else 1 end), sum(case when broadcast_id is null then 1 else 0 end)
+        from mail_deliveries where status = 'sent' and sent_at is not null group by 1, 2;
+
+      create or replace function mail_deliveries_added() returns trigger language plpgsql as $$
+      begin
+        insert into mail_delivery_totals as t (campaign_id, step_id, recipients, waiting, sent, failed, skipped, clicked, bounced, complained, unsubscribed, problems)
+        select * from (
+        select coalesce(broadcast_id, automation_id) as campaign_id, coalesce(step_id, '') as step_id,
+               sum(n) as recipients,
+               sum(case when status in ('pending', 'queued') then n else 0 end) as waiting,
+               sum(case when status = 'sent' then n else 0 end) as sent,
+               sum(case when status = 'failed' then n else 0 end) as failed,
+               sum(case when status = 'skipped' then n else 0 end) as skipped,
+               sum(case when clicked_at is not null then n else 0 end) as clicked,
+               sum(case when bounced_at is not null then n else 0 end) as bounced,
+               sum(case when complained_at is not null then n else 0 end) as complained,
+               sum(case when unsubscribed_at is not null then n else 0 end) as unsubscribed,
+               sum(case when (status in ('failed', 'skipped') or bounced_at is not null or complained_at is not null) then n else 0 end) as problems
+          from (select 1 as n, * from added) changed group by 1, 2) d
+         where d.recipients <> 0 or d.waiting <> 0 or d.sent <> 0 or d.failed <> 0 or d.skipped <> 0 or d.clicked <> 0 or d.bounced <> 0 or d.complained <> 0 or d.unsubscribed <> 0 or d.problems <> 0
+         order by 1, 2
+        on conflict (campaign_id, step_id) do update
+          set recipients = t.recipients + excluded.recipients,
+              waiting = t.waiting + excluded.waiting,
+              sent = t.sent + excluded.sent,
+              failed = t.failed + excluded.failed,
+              skipped = t.skipped + excluded.skipped,
+              clicked = t.clicked + excluded.clicked,
+              bounced = t.bounced + excluded.bounced,
+              complained = t.complained + excluded.complained,
+              unsubscribed = t.unsubscribed + excluded.unsubscribed,
+              problems = t.problems + excluded.problems;
+        insert into mail_delivery_hours as t (sent_hour, clicked_hour, broadcasts, automations)
+        select * from (
+        select to_char(sent_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24') as sent_hour, coalesce(to_char(clicked_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24'), '') as clicked_hour,
+               sum(case when broadcast_id is null then 0 else n end) as broadcasts, sum(case when broadcast_id is null then n else 0 end) as automations
+          from (select 1 as n, * from added) changed where status = 'sent' and sent_at is not null group by 1, 2) d
+         where d.broadcasts <> 0 or d.automations <> 0
+         order by 1, 2
+        on conflict (sent_hour, clicked_hour) do update
+          set broadcasts = t.broadcasts + excluded.broadcasts, automations = t.automations + excluded.automations;
+        return null;
+      end;
+      $$;
+      drop trigger if exists mail_deliveries_added on mail_deliveries;
+      create trigger mail_deliveries_added after insert on mail_deliveries referencing new table as added
+        for each statement execute function mail_deliveries_added();
+
+      create or replace function mail_deliveries_removed() returns trigger language plpgsql as $$
+      begin
+        insert into mail_delivery_totals as t (campaign_id, step_id, recipients, waiting, sent, failed, skipped, clicked, bounced, complained, unsubscribed, problems)
+        select * from (
+        select coalesce(broadcast_id, automation_id) as campaign_id, coalesce(step_id, '') as step_id,
+               sum(n) as recipients,
+               sum(case when status in ('pending', 'queued') then n else 0 end) as waiting,
+               sum(case when status = 'sent' then n else 0 end) as sent,
+               sum(case when status = 'failed' then n else 0 end) as failed,
+               sum(case when status = 'skipped' then n else 0 end) as skipped,
+               sum(case when clicked_at is not null then n else 0 end) as clicked,
+               sum(case when bounced_at is not null then n else 0 end) as bounced,
+               sum(case when complained_at is not null then n else 0 end) as complained,
+               sum(case when unsubscribed_at is not null then n else 0 end) as unsubscribed,
+               sum(case when (status in ('failed', 'skipped') or bounced_at is not null or complained_at is not null) then n else 0 end) as problems
+          from (select -1 as n, * from removed) changed group by 1, 2) d
+         where d.recipients <> 0 or d.waiting <> 0 or d.sent <> 0 or d.failed <> 0 or d.skipped <> 0 or d.clicked <> 0 or d.bounced <> 0 or d.complained <> 0 or d.unsubscribed <> 0 or d.problems <> 0
+         order by 1, 2
+        on conflict (campaign_id, step_id) do update
+          set recipients = t.recipients + excluded.recipients,
+              waiting = t.waiting + excluded.waiting,
+              sent = t.sent + excluded.sent,
+              failed = t.failed + excluded.failed,
+              skipped = t.skipped + excluded.skipped,
+              clicked = t.clicked + excluded.clicked,
+              bounced = t.bounced + excluded.bounced,
+              complained = t.complained + excluded.complained,
+              unsubscribed = t.unsubscribed + excluded.unsubscribed,
+              problems = t.problems + excluded.problems;
+        insert into mail_delivery_hours as t (sent_hour, clicked_hour, broadcasts, automations)
+        select * from (
+        select to_char(sent_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24') as sent_hour, coalesce(to_char(clicked_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24'), '') as clicked_hour,
+               sum(case when broadcast_id is null then 0 else n end) as broadcasts, sum(case when broadcast_id is null then n else 0 end) as automations
+          from (select -1 as n, * from removed) changed where status = 'sent' and sent_at is not null group by 1, 2) d
+         where d.broadcasts <> 0 or d.automations <> 0
+         order by 1, 2
+        on conflict (sent_hour, clicked_hour) do update
+          set broadcasts = t.broadcasts + excluded.broadcasts, automations = t.automations + excluded.automations;
+        return null;
+      end;
+      $$;
+      drop trigger if exists mail_deliveries_removed on mail_deliveries;
+      create trigger mail_deliveries_removed after delete on mail_deliveries referencing old table as removed
+        for each statement execute function mail_deliveries_removed();
+
+      create or replace function mail_deliveries_changed() returns trigger language plpgsql as $$
+      begin
+        insert into mail_delivery_totals as t (campaign_id, step_id, recipients, waiting, sent, failed, skipped, clicked, bounced, complained, unsubscribed, problems)
+        select * from (
+        select coalesce(broadcast_id, automation_id) as campaign_id, coalesce(step_id, '') as step_id,
+               sum(n) as recipients,
+               sum(case when status in ('pending', 'queued') then n else 0 end) as waiting,
+               sum(case when status = 'sent' then n else 0 end) as sent,
+               sum(case when status = 'failed' then n else 0 end) as failed,
+               sum(case when status = 'skipped' then n else 0 end) as skipped,
+               sum(case when clicked_at is not null then n else 0 end) as clicked,
+               sum(case when bounced_at is not null then n else 0 end) as bounced,
+               sum(case when complained_at is not null then n else 0 end) as complained,
+               sum(case when unsubscribed_at is not null then n else 0 end) as unsubscribed,
+               sum(case when (status in ('failed', 'skipped') or bounced_at is not null or complained_at is not null) then n else 0 end) as problems
+          from (select 1 as n, * from added union all select -1, * from removed) changed group by 1, 2) d
+         where d.recipients <> 0 or d.waiting <> 0 or d.sent <> 0 or d.failed <> 0 or d.skipped <> 0 or d.clicked <> 0 or d.bounced <> 0 or d.complained <> 0 or d.unsubscribed <> 0 or d.problems <> 0
+         order by 1, 2
+        on conflict (campaign_id, step_id) do update
+          set recipients = t.recipients + excluded.recipients,
+              waiting = t.waiting + excluded.waiting,
+              sent = t.sent + excluded.sent,
+              failed = t.failed + excluded.failed,
+              skipped = t.skipped + excluded.skipped,
+              clicked = t.clicked + excluded.clicked,
+              bounced = t.bounced + excluded.bounced,
+              complained = t.complained + excluded.complained,
+              unsubscribed = t.unsubscribed + excluded.unsubscribed,
+              problems = t.problems + excluded.problems;
+        insert into mail_delivery_hours as t (sent_hour, clicked_hour, broadcasts, automations)
+        select * from (
+        select to_char(sent_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24') as sent_hour, coalesce(to_char(clicked_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24'), '') as clicked_hour,
+               sum(case when broadcast_id is null then 0 else n end) as broadcasts, sum(case when broadcast_id is null then n else 0 end) as automations
+          from (select 1 as n, * from added union all select -1, * from removed) changed where status = 'sent' and sent_at is not null group by 1, 2) d
+         where d.broadcasts <> 0 or d.automations <> 0
+         order by 1, 2
+        on conflict (sent_hour, clicked_hour) do update
+          set broadcasts = t.broadcasts + excluded.broadcasts, automations = t.automations + excluded.automations;
+        return null;
+      end;
+      $$;
+      drop trigger if exists mail_deliveries_changed on mail_deliveries;
+      create trigger mail_deliveries_changed after update on mail_deliveries referencing old table as removed new table as added
+        for each statement execute function mail_deliveries_changed();
+    `,
+  },
+  {
+    // A broadcast can go to every member (`service`), not only to those who
+    // agreed to receive news.
+    id: '056_broadcast_purpose',
+    sql: `
+      alter table mail_broadcasts add column if not exists purpose text not null default 'marketing';
+    `,
+  },
+  {
+    // An email the site sends by itself can have a sender of its own. Empty
+    // means the site's. Broadcasts and automations keep theirs in their JSON.
+    id: '057_template_sender',
+    sql: `
+      alter table mail_templates add column if not exists from_address text not null default '';
+      alter table mail_templates add column if not exists from_name text not null default '';
+      alter table mail_templates add column if not exists reply_to text not null default '';
     `,
   },
 ]

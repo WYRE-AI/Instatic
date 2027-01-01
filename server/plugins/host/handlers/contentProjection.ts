@@ -20,6 +20,7 @@ import type {
 } from '@core/data/schemas'
 import type { DbClient } from '../../../db/client'
 import { getDataTableBySlug, listDataTables } from '../../../repositories/data'
+import { MAIN_SCOPE } from '../../../branches/scope'
 
 /**
  * Project the host's full `DataField` union onto the narrowed
@@ -180,7 +181,7 @@ export function tableSchema(
 }
 
 export async function buildTableSlugLookup(db: DbClient): Promise<Map<string, string>> {
-  const tables = await listDataTables(db)
+  const tables = await listDataTables(db, MAIN_SCOPE)
   return new Map(tables.map((t) => [t.id, t.slug]))
 }
 
@@ -208,15 +209,17 @@ export async function resolveTableBySlug(
   db: DbClient,
   slug: string,
 ): Promise<DataTable> {
-  const found = await getDataTableBySlug(db, slug)
+  const found = await getDataTableBySlug(db, MAIN_SCOPE, slug)
   if (!found) throw new Error(`Content table "${slug}" not found`)
   return found
 }
 
 /**
- * Compute the denormalized slug for a row. Mirrors what the host's CMS
- * handlers do at the boundary: prefer `cells.slug` when the table has a
- * slug field; fall back to an empty string for tables without one.
+ * The slug a plugin's cells carry: `cells.slug` when the table has a slug
+ * field, an empty string otherwise. A plugin's slug is stored as given (it
+ * may hold characters the admin's own normaliser would drop); the caller
+ * writes the same value to the `slug` cell with `cellsWithSlug`, so the
+ * column and the cell never part.
  */
 export function denormalizeSlug(table: DataTable, cells: Record<string, unknown>): string {
   const hasSlugField = table.fields.some((f) => f.id === 'slug')

@@ -1,3 +1,4 @@
+import { EXTENSION_FOR_MIME } from '../../media/fileTypes'
 /**
  * Media library endpoints — capabilities split per-operation.
  *
@@ -14,6 +15,11 @@
  *                                                  permitted on already-trashed
  *                                                  assets) and removes the file
  *                                                  (`media.delete`)
+ *   POST   /admin/api/cms/media/lookup         — which content hashes the library
+ *                                                  already holds (Site Import
+ *                                                  reuses those files)
+ *                                                  body: { contentHashes: string[] }
+ *                                                  (`media.read`)
  *   POST   /admin/api/cms/media/:id/restore    — restore a soft-deleted asset
  *                                                  (`media.write`)
  *   POST   /admin/api/cms/media/:id/replace    — overwrite the bytes for an asset
@@ -41,6 +47,7 @@ import { requireCapability } from '../../auth/authz'
 import {
   assignAssetToFolders,
   deleteMediaAsset,
+  findMediaAssetsByContentHash,
   getMediaAsset,
   listMediaAssets,
   restoreMediaAsset,
@@ -53,15 +60,14 @@ import { Type } from '@core/utils/typeboxHelpers'
 import { CMS_API_PREFIX } from './shared'
 import { runRouteTable, type Route, type RouteParams } from './routeTable'
 import {
-  EXTENSION_FOR_MIME,
   MAX_MEDIA_BYTES,
   acceptReplacementMedia,
   acceptUploadedMedia,
-  readUploadedFile,
+  readUploadForm,
 } from './mediaUpload'
-import { removeVariantFiles } from './mediaVariants'
-import { dispatchDelete } from './mediaUploadDispatch'
+import { removeMediaAssetFiles } from './mediaVariants'
 import { materializeAssetListForClient } from '../../publish/mediaPresentation'
+import { CmsMediaLookupRequestSchema } from '@core/persistence/responseSchemas'
 
 const MEDIA_LIBRARY_MIMES = Object.keys(EXTENSION_FOR_MIME) as Array<
   keyof typeof EXTENSION_FOR_MIME
@@ -84,7 +90,7 @@ function readQueryFlag(url: URL, key: string): boolean {
   return value === '1' || value === 'true'
 }
 
-const UpdateMediaMetadataBodySchema = Type.Object({
+export const UpdateMediaMetadataBodySchema = Type.Object({
   filename: Type.Optional(Type.String()),
   altText: Type.Optional(Type.String()),
   caption: Type.Optional(Type.String()),
@@ -114,6 +120,11 @@ function buildMetadataPatch(body: { filename?: string; altText?: string; caption
 // ─────────────────────────────────────────────────────────────────────────────
 // Per-route handlers
 // ─────────────────────────────────────────────────────────────────────────────
+
+export const AssignFoldersBodySchema = Type.Object({
+  add: Type.Optional(Type.Array(Type.String())),
+  remove: Type.Optional(Type.Array(Type.String())),
+})
 
 async function handleListMedia(req: Request, db: DbClient): Promise<Response> {
   const user = await requireCapability(req, db, 'media.read')
@@ -145,11 +156,24 @@ async function handleListMedia(req: Request, db: DbClient): Promise<Response> {
   return jsonResponse({ assets: materialized })
 }
 
+/** `MEDIA_LOOKUP_MAX_HASHES` quoted 64-character hashes are about 670 KB of JSON. */
+const MAX_LOOKUP_BODY_BYTES = 1024 * 1024
+
+async function handleLookupMedia(req: Request, db: DbClient): Promise<Response> {
+  const user = await requireCapability(req, db, 'media.read')
+  if (user instanceof Response) return user
+
+  const body = await readValidatedBody(req, CmsMediaLookupRequestSchema, { maxBytes: MAX_LOOKUP_BODY_BYTES })
+  if (!body) return badRequest('Invalid request body')
+  const matches = await findMediaAssetsByContentHash(db, body.contentHashes)
+  return jsonResponse({ matches })
+}
+
 async function handleUploadMedia(req: Request, db: DbClient): Promise<Response> {
   const user = await requireCapability(req, db, 'media.write')
   if (user instanceof Response) return user
 
-  const file = await readUploadedFile(req)
+  const { file, altText } = await readUploadForm(req)
   if (!file) return badRequest('Missing file')
 
   const result = await acceptUploadedMedia(db, {
@@ -158,6 +182,7 @@ async function handleUploadMedia(req: Request, db: DbClient): Promise<Response> 
     allowedMimes: MEDIA_LIBRARY_MIMES,
     role: 'original',
     uploadedByUserId: user.id,
+    ...(altText !== undefined ? { altText } : {}),
     oversizedMessage: 'File exceeds the 50 MB hard limit',
     unsupportedMessage: 'Only JPEG, PNG, GIF, WebP, SVG, MP4, WebM, and web font (WOFF, WOFF2, TTF, OTF) files can be uploaded',
   })
@@ -189,7 +214,7 @@ async function handleReplaceMedia(
   const user = await requireCapability(req, db, 'media.replace')
   if (user instanceof Response) return user
 
-  const file = await readUploadedFile(req)
+  const { file } = await readUploadForm(req)
   if (!file) return badRequest('Missing file')
 
   const result = await acceptReplacementMedia(db, params.id, {
@@ -200,7 +225,7 @@ async function handleReplaceMedia(
     uploadedByUserId: user.id,
     oversizedMessage: 'File exceeds the 50 MB hard limit',
     unsupportedMessage: 'Only JPEG, PNG, GIF, WebP, SVG, MP4, WebM, and web font (WOFF, WOFF2, TTF, OTF) files can be uploaded',
-  })
+  }, 'reject')
   if (result instanceof Response) return result
   return jsonResponse({ asset: result })
 }
@@ -213,10 +238,6 @@ async function handleAssignMediaFolders(
   const user = await requireCapability(req, db, 'media.write')
   if (user instanceof Response) return user
 
-  const AssignFoldersBodySchema = Type.Object({
-    add: Type.Optional(Type.Array(Type.String())),
-    remove: Type.Optional(Type.Array(Type.String())),
-  })
   const body = await readValidatedBody(req, AssignFoldersBodySchema)
   if (!body) return badRequest('Invalid request body')
   const add = body.add ?? []
@@ -272,17 +293,10 @@ async function handleDeleteMedia(
   if (!existing) return notFound()
   if (!existing.deletedAt) return badRequest('Asset must be soft-deleted before purge')
 
-  // Snapshot the variant list BEFORE the row delete so we know which
-  // extra bytes to sweep from each variant's adapter alongside the original.
-  const variants = existing.variants
-  const adapterId = existing.storageAdapterId
   const deleted = await deleteMediaAsset(db, params.id)
   if (!deleted) return notFound()
 
-  await dispatchDelete(adapterId, deleted.storagePath).catch((err) => {
-    console.error('[media] hard-delete original byte sweep failed (orphaned bytes):', err)
-  })
-  await removeVariantFiles(variants)
+  await removeMediaAssetFiles(deleted)
   return jsonResponse({ ok: true })
 }
 
@@ -292,9 +306,10 @@ async function handleDeleteMedia(
 
 const ID_PATTERN = '(?<id>[^/]+)'
 
-const MEDIA_ROUTES: readonly Route<[]>[] = [
+export const MEDIA_ROUTES: readonly Route<[]>[] = [
   { method: 'GET', pattern: MEDIA_PREFIX, handler: handleListMedia },
   { method: 'POST', pattern: MEDIA_PREFIX, handler: handleUploadMedia },
+  { method: 'POST', pattern: `${MEDIA_PREFIX}/lookup`, handler: handleLookupMedia },
   {
     method: 'POST',
     pattern: new RegExp(`^${MEDIA_PREFIX}/${ID_PATTERN}/restore$`),

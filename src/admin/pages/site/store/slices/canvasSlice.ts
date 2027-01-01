@@ -1,13 +1,13 @@
 import type { EditorStoreSliceCreator } from '@site/store/types'
 import {
   INITIAL_ZOOM,
-  RESET_ZOOM,
   clampZoom,
   clampPan,
   nearestZoomStep,
 } from '@site/canvas/math'
 
-type CanvasMode = 'select' | 'pan' | 'insert'
+/** `pan` is the Hand tool: a primary-button drag pans the design canvas instead of selecting. */
+type CanvasMode = 'select' | 'pan'
 
 interface AgentSnapshotCaptureRequest {
   requestId: string
@@ -56,7 +56,7 @@ interface CanvasSlice {
    * the default page canvas (activeDocument === null). Cleared on exit.
    */
   previousActivePageId: string | null
-  /** Current editor interaction mode */
+  /** Active canvas tool: `select` (default) or `pan` (Hand tool, design view only). */
   canvasMode: CanvasMode
   /** Current canvas render mode — 'design' (multi-breakpoint canvas) or 'live' (single real-size editable frame) */
   canvasView: CanvasView
@@ -91,6 +91,8 @@ interface CanvasSlice {
   /** Set (or clear, with null) the active custom-condition editing context. */
   setActiveConditionId: (id: string | null) => void
   setActivePage: (pageId: string) => void
+  /** Switch between the Select tool and the Hand tool. */
+  toggleHandTool: () => void
   setCanvasMode: (mode: CanvasMode) => void
   setCanvasView: (view: CanvasView) => void
   /** Toggle (or set) whether runtime scripts run inside the editable iframes. */
@@ -99,7 +101,6 @@ interface CanvasSlice {
   toggleBreakpointCollapsed: (id: string) => void
   /** Mount or release the agent's one-shot offscreen snapshot frame. */
   setAgentSnapshotCaptureRequest: (request: AgentSnapshotCaptureRequest | null) => void
-  resetView: () => void
   /**
    * Step zoom up to the next preset level. When `originX`/`originY` are
    * provided (in viewport-space, relative to the canvas root), the pan is
@@ -151,6 +152,10 @@ export const createCanvasSlice: EditorStoreSliceCreator<CanvasSlice> = (set, get
 
   setActivePage: (pageId) => set({ activePageId: pageId }),
 
+  toggleHandTool: () => set((s) => {
+    s.canvasMode = s.canvasMode === 'pan' ? 'select' : 'pan'
+  }),
+
   setCanvasMode: (mode) => set({ canvasMode: mode }),
 
   setCanvasView: (view) => set({ canvasView: view }),
@@ -166,8 +171,6 @@ export const createCanvasSlice: EditorStoreSliceCreator<CanvasSlice> = (set, get
   setAgentSnapshotCaptureRequest: (agentSnapshotCaptureRequest) => set({
     agentSnapshotCaptureRequest,
   }),
-
-  resetView: () => set({ zoom: RESET_ZOOM, panX: 0, panY: 0 }),
 
   zoomIn: (originX, originY) => {
     const { zoom, panX, panY, zoomTo } = get()

@@ -16,6 +16,12 @@
  *   • Bundled outputs in `dist/server/index.js` and `dist/modules/index.js`
  *     pass the same scan (catches authors that bypass `instatic-plugin build`)
  *   • If `network.outbound` is requested, `networkAllowedHosts` is non-empty
+ *   • Every requested `cms.content.*` permission is consumed by a
+ *     `contentAccess` entry declaring the matching mode (the missing-
+ *     allowlist case is already a manifest error from `parsePluginManifest`)
+ *   • `appScopes` needs the `members.read` permission (a manifest error
+ *     from `parsePluginManifest`), and every scope a member route opens
+ *     itself to apps under (`{ app: { scope: 'read' } }`) is declared there
  *
  * The intent: catch every common authoring mistake BEFORE the developer
  * uploads a zip, so they get a precise error in their terminal instead of
@@ -25,9 +31,13 @@ import { existsSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { findSandboxLiterals } from '@core/plugins/sandboxScan'
-import { parsePluginManifest } from '@core/plugins/manifest'
+import { isExternalFrontendScriptSrc, parsePluginManifest } from '@core/plugins/manifest'
+import DOMPurify from 'dompurify'
+import { JSDOM } from 'jsdom'
+import { configureRichtextSanitizer, type DOMPurifyRuntime } from '@core/sanitize'
 import { readPluginDefinition } from './build'
 import type { PluginDefinition } from '../builders/definePlugin'
+import { CONTENT_ACCESS_MODE_PERMISSIONS, type ContentAccessMode } from '../manifest'
 
 export type LintSeverity = 'error' | 'warning'
 
@@ -53,6 +63,20 @@ const SANDBOXED_ENTRYPOINTS: ReadonlyArray<'server' | 'modules'> = ['server', 'm
  * `instatic-plugin.config.ts`; everything else is reported as a finding so the
  * CLI can list multiple problems in one pass.
  */
+let mailRendererReady = false
+
+/**
+ * Give the email renderer a DOM to parse with. The manifest parser renders
+ * every declared email template to check it, exactly as the server will
+ * when the plugin is installed; a command-line process has no DOM of its own.
+ */
+function ensureMailRenderer(): void {
+  if (mailRendererReady) return
+  const createDOMPurify = DOMPurify as unknown as (window: Window) => DOMPurifyRuntime
+  configureRichtextSanitizer(createDOMPurify(new JSDOM('').window as unknown as Window))
+  mailRendererReady = true
+}
+
 export async function lintPlugin(sourceDir: string): Promise<LintResult> {
   const absoluteSource = resolve(sourceDir)
   let definition: PluginDefinition
@@ -81,6 +105,7 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
   // undefined optional fields, so the in-memory manifest is the same
   // shape the host parses from the zipped `plugin.json`.
   try {
+    ensureMailRenderer()
     parsePluginManifest(manifest)
   } catch (err) {
     findings.push({
@@ -129,6 +154,33 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
     }
   }
 
+  // ---- cms.content.* + contentAccess coherence ---------------------------
+  //
+  // `parsePluginManifest` above already fails hard when any `cms.content.*`
+  // permission is declared with no `contentAccess` at all, and when an
+  // entry mode lacks its matching permission. The remaining gap: a
+  // permission whose mode appears in no entry. The host enforces access
+  // per table+mode and fails closed, so every call under that permission
+  // is rejected at runtime — and the install consent screen advertises
+  // capability the plugin can never use. (Skipped when `contentAccess` is
+  // empty so the parser's error isn't double-reported as warnings.)
+  const contentAccess = manifest.contentAccess ?? []
+  if (contentAccess.length > 0) {
+    for (const mode of Object.keys(CONTENT_ACCESS_MODE_PERMISSIONS) as ContentAccessMode[]) {
+      const permission = CONTENT_ACCESS_MODE_PERMISSIONS[mode]
+      if (!manifest.permissions.includes(permission)) continue
+      if (contentAccess.some((entry) => entry.modes.includes(mode))) continue
+      findings.push({
+        severity: 'warning',
+        scope: 'manifest',
+        message:
+          `\`${permission}\` permission is requested but no \`contentAccess\` entry declares mode "${mode}". ` +
+          `The host fails closed per table+mode, so every ${mode} call will be rejected at runtime — ` +
+          `add the mode to a table entry or drop the permission.`,
+      })
+    }
+  }
+
   // ---- frontend.assets coherence ----------------------------------------
   //
   // Permission ↔ declarations:
@@ -140,7 +192,9 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
   //    error in their terminal pre-upload).
   const declaredAssets = manifest.frontend?.assets ?? []
   const hasFrontendPermission = manifest.permissions.includes('frontend.assets')
-  if (hasFrontendPermission && declaredAssets.length === 0) {
+  const declaredOrigins = manifest.frontend?.origins
+  const declaredOriginCount = (declaredOrigins?.scripts?.length ?? 0) + (declaredOrigins?.frames?.length ?? 0)
+  if (hasFrontendPermission && declaredAssets.length === 0 && declaredOriginCount === 0) {
     findings.push({
       severity: 'warning',
       scope: 'manifest',
@@ -158,6 +212,25 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
         'Add `permissions.frontendAssets` to the plugin permissions list.',
     })
   }
+  // ---- mail coherence ---------------------------------------------------
+  //
+  //  - A mail permission with no template has nothing it could send.
+  //  (The manifest parser refuses templates without a mail permission, a
+  //  `{name}` a template uses without declaring it, and a `link` variable
+  //  that does not stand alone. It renders each template to find the last,
+  //  which is why this command gives it an HTML parser: `ensureMailRenderer`.)
+  const mailTemplates = manifest.mail?.templates ?? []
+  const hasMailPermission =
+    manifest.permissions.includes('mail.send') || manifest.permissions.includes('mail.send.external')
+  if (hasMailPermission && mailTemplates.length === 0) {
+    findings.push({
+      severity: 'warning',
+      scope: 'manifest',
+      message:
+        'A mail permission is requested but `mail.templates[]` is empty. ' +
+        'A plugin can only send templates it declares: declare one or drop the permission.',
+    })
+  }
   // Every declared `script` / `style` references a file under `frontend/`;
   // make sure the source exists. The build CLI bundles every `.ts`/`.tsx`
   // file in `frontend/` to `dist/frontend/<name>.js`, so the source we
@@ -168,7 +241,9 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
       : asset.kind === 'style'
         ? asset.href
         : null
-    if (!ref) continue
+    // An absolute script address loads from a declared third-party origin
+    // (the manifest parser has already checked the host), not from the zip.
+    if (!ref || isExternalFrontendScriptSrc(ref)) continue
     const sourceTs = join(absoluteSource, ref.replace(/\.js$/, '.ts'))
     const sourceTsx = join(absoluteSource, ref.replace(/\.js$/, '.tsx'))
     const builtFile = join(absoluteSource, 'dist', ref)
@@ -246,19 +321,39 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
 
   // ---- source files do not reference Node/Bun primitives -----------------
 
+  const declaredAppScopes = new Set((manifest.appScopes ?? []).map((scope) => scope.name))
   for (const { kind, path: relDir } of entrypointSources) {
     if (kind !== 'server' && kind !== 'modules') continue
     const sourceDirAbs = join(absoluteSource, relDir)
     if (!existsSync(sourceDirAbs)) continue
     for (const file of walkSources(sourceDirAbs)) {
       const text = await readFile(file, 'utf-8')
+      // Findings report POSIX-style relative paths on every platform.
+      const relFile = file.slice(absoluteSource.length + 1).replaceAll('\\', '/')
+      // A member route may open itself to apps only under a scope the
+      // manifest declares; the host refuses anything else and activation
+      // fails. Scopes written as plain string literals are checked here.
+      if (kind === 'server') {
+        for (const scope of routeAppScopeLiterals(text)) {
+          if (declaredAppScopes.has(scope)) continue
+          findings.push({
+            severity: 'error',
+            scope: 'source:server',
+            message:
+              `a route opens itself to apps under the scope "${scope}", which \`appScopes\` does not declare. ` +
+              `Activation will fail. Add { name: '${scope}', description: '…' } to \`appScopes\` ` +
+              `(it needs the \`members.read\` permission).`,
+            file: relFile,
+          })
+        }
+      }
       const offenders = findSandboxLiterals(text)
       for (const offender of offenders) {
         findings.push({
           severity: 'error',
           scope: `source:${kind}`,
           message: `references forbidden sandbox literal \`${offender.literal}\` — plugin code can't reach Node/Bun runtime APIs. Use the SDK instead.`,
-          file: file.slice(absoluteSource.length + 1),
+          file: relFile,
         })
       }
     }
@@ -285,6 +380,23 @@ export async function lintPlugin(sourceDir: string): Promise<LintResult> {
   }
 
   return { pluginId: manifest.id, findings }
+}
+
+// ---------------------------------------------------------------------------
+// Source scans
+// ---------------------------------------------------------------------------
+
+/**
+ * The app scopes a server source names in route options, as written:
+ * `{ app: { scope: 'read' } }`. Only plain string literals are found; a
+ * scope built at runtime is left to the host's check at activation.
+ */
+function routeAppScopeLiterals(source: string): string[] {
+  const found = new Set<string>()
+  for (const match of source.matchAll(/\bapp\s*:\s*\{\s*scope\s*:\s*(['"`])([^'"`\n$]+)\1/g)) {
+    found.add(match[2]!)
+  }
+  return [...found]
 }
 
 // ---------------------------------------------------------------------------

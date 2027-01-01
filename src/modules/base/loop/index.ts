@@ -26,12 +26,17 @@
  * shared `htmlTag` helper (same controls as `base.container`): authors
  * can pick a built-in tag (div, ul, nav, …) or supply a custom name.
  * Default is 'div' so existing loops keep their current published HTML.
+ * It also carries `htmlAttributes` like the other structural modules —
+ * a repeated list is exactly the element third-party scripts and
+ * assistive technology need to address (`role`, `aria-label`, a `data-*`
+ * hook for a carousel or filter script).
  */
 import type { ModuleDefinition } from '@core/module-engine'
 import { registry } from '@core/module-engine'
 import { Type, Value, type Static } from '@core/utils/typeboxHelpers'
 import { BoxStackSolidIcon } from 'pixel-art-icons/icons/box-stack-solid'
-import { resolveHtmlTag } from '@modules/base/utils/htmlTag'
+import { resolveHtmlTag } from '@core/htmlAttributes'
+import { HtmlAttributesPropSchemaOptions } from '@modules/base/shared/htmlAttributes'
 import { LoopEditor } from './LoopEditor'
 
 const LoopPropsSchema = Type.Object({
@@ -41,13 +46,16 @@ const LoopPropsSchema = Type.Object({
   // model; Value.Create yields {} which matches the runtime default.
   filters: Type.Record(Type.String(), Type.Unknown(), { default: {} }),
   orderBy: Type.String({ default: '' }),
-  direction: Type.Union([Type.Literal('asc'), Type.Literal('desc')], { default: 'desc' }),
+  // Unset until the author picks one: the loop then runs in its source's
+  // `defaultDirection` (see `resolveLoopDirection` in @core/loops).
+  direction: Type.Optional(Type.Union([Type.Literal('asc'), Type.Literal('desc')])),
   limit: Type.Number({ default: 10 }),
   offset: Type.Number({ default: 0 }),
   pagination: Type.Union([Type.Literal('none'), Type.Literal('infinite')], { default: 'none' }),
   pageSize: Type.Number({ default: 10 }),
   tag: Type.String({ default: 'div' }),
   customTag: Type.String({ default: '' }),
+  htmlAttributes: Type.Record(Type.String(), Type.String(), HtmlAttributesPropSchemaOptions),
 })
 
 type LoopProps = Static<typeof LoopPropsSchema>

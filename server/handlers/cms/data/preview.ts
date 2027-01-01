@@ -11,7 +11,8 @@
  * synthetic `LoopItem` from the request's draft cells (or the active
  * version's cells when no overrides are passed). The HTML is post-
  * processed by the same `applyPublishedHtmlPipeline` as a public-route
- * response so plugin asset injection + filter hooks behave identically.
+ * response so plugin asset injection behaves identically. It is marked as
+ * a preview: plugin `publish.html` filters are not handed unpublished work.
  *
  * Security: requires data-read access on the row's table. The endpoint
  * does NOT mutate the database — it's a render-only pipeline.
@@ -20,21 +21,24 @@
 import { Type } from '@sinclair/typebox'
 import type { DbClient } from '../../../db/client'
 import type { DataRow, DataRowCells, PublishedDataRow } from '@core/data/schemas'
+import { readEntrySeoOverride } from '@core/data/cells'
 import { resolveTemplateChain, composeTemplateChain } from '@core/templates'
 import { buildRouteFrame } from '@core/templates/contextFrames'
 import { publishPage } from '@core/publisher'
 import { buildSiteCssBundle } from '../../../publish/siteCssBundle'
-import { buildPublishedSiteModuleJsMap } from '../../../publish/moduleJsBundle'
-import { getPublishVersion } from '../../../publish/publishState'
-import { prefetchLoopData, publishedDataRowToLoopItem } from '../../../publish/loopPrefetch'
+import { buildPublishedSiteModuleJsMap, resolveModuleScripts } from '../../../publish/moduleJsBundle'
+import { draftLoopRowsFor, prefetchLoopData, publishedDataRowToEntryItem } from '../../../publish/loopPrefetch'
+import { LOOP_RUNTIME_VERSION } from '../../../publish/loopRuntime'
 import { prefetchMediaAssets } from '../../../publish/mediaPrefetch'
 import { registry } from '@core/module-engine'
 import { getLatestPublishedSiteSnapshot } from '../../../repositories/publish'
 import { getDataRow, getDataTable } from '../../../repositories/data'
 import { applyPublishedHtmlPipeline } from '../../../publish/publishedHtmlPipeline'
 import { badRequest, jsonResponse, readValidatedBody } from '../../../http'
-import { canReadDataRow, forbidden, requireDataAccess } from './access'
+import { forbidden, requireDataAccess } from './access'
+import { canReadDataRow, canReadTable } from '../../../auth/dataAccess'
 import type { RouteParams } from '../routeTable'
+import type { BranchScope } from '../../../branches/scope'
 
 const CSS_ASSET_BASE_URL = '/_instatic/css/'
 const LOOP_ENDPOINT_BASE_URL = '/_instatic/loop/'
@@ -43,7 +47,7 @@ const LOOP_ENDPOINT_BASE_URL = '/_instatic/loop/'
 // Request schema
 // ---------------------------------------------------------------------------
 
-const PreviewBodySchema = Type.Object({
+export const PreviewBodySchema = Type.Object({
   /**
    * Override the entry's persisted cells with the draft state the
    * editor holds in memory. When omitted (or partial), the persisted
@@ -60,15 +64,18 @@ export async function handleRowPreview(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const user = await requireDataAccess(req, db)
   if (user instanceof Response) return user
 
-  const row = await getDataRow(db, params.id)
+  const row = await getDataRow(db, scope, params.id)
   if (!row) return jsonResponse({ error: 'Row not found' }, { status: 404 })
 
-  const table = await getDataTable(db, row.tableId)
+  const table = await getDataTable(db, scope, row.tableId)
   if (!table) return jsonResponse({ error: 'Table not found' }, { status: 404 })
+  // System-table rows need data.system.tables.read even to preview (GHSA-x69h).
+  if (!canReadTable(user, table)) return jsonResponse({ error: 'Row not found' }, { status: 404 })
 
   if (!canReadDataRow(user, row)) return forbidden()
   if (table.kind !== 'postType') return badRequest('Only post-type rows can be previewed')
@@ -95,7 +102,9 @@ export async function handleRowPreview(
   }
   const merged = composeTemplateChain(chain, { kind: 'entry' })
   // The template chain has no Page for the entry, so composeTemplateChain
-  // can't know its title — the entry's own (draft) title is the real document title.
+  // can't know its title — the entry's own (draft) title is the real page
+  // title. The draft SEO override travels separately through
+  // `documentMeta` so it only ever reaches the `<head>`, mirroring publish.
   if (typeof draftCells.title === 'string') merged.title = draftCells.title
 
   // Build a synthetic PublishedDataRow with the draft cells merged in.
@@ -106,10 +115,13 @@ export async function handleRowPreview(
   const publicPath = buildEntryPublicPath(table.routeBase, draftPublishedRow.slug)
   const syntheticUrl = new URL(`http://localhost${publicPath}`)
   const templateContext = {
-    entryStack: [publishedDataRowToLoopItem(draftPublishedRow)],
+    entryStack: [await publishedDataRowToEntryItem(db, draftPublishedRow, table.fields)],
     route: buildRouteFrame(syntheticUrl.toString()),
   }
-  const loopData = await prefetchLoopData(merged, snapshot.site, db)
+  // The template's loops can bind any table, so they follow what this caller
+  // may open: published rows on main, and off main the branch's draft rows
+  // for a caller who may see every one of them.
+  const loopData = await prefetchLoopData(merged, snapshot.site, db, undefined, await draftLoopRowsFor(db, scope, user))
   const mediaAssets = await prefetchMediaAssets(merged, snapshot.site, registry, db, {
     templateContext,
     loopData,
@@ -118,6 +130,7 @@ export async function handleRowPreview(
 
   const published = publishPage(merged, snapshot.site, registry, {
     templateContext,
+    documentMeta: readEntrySeoOverride(draftCells),
     runtimeAssets: snapshot.runtimeAssets,
     runtimePackageImportmap: snapshot.runtimePackageImportmap,
     cssEmission: 'external',
@@ -126,6 +139,7 @@ export async function handleRowPreview(
     loopData,
     mediaAssets,
     loopEndpointBaseUrl: LOOP_ENDPOINT_BASE_URL,
+    loopRuntimeVersion: LOOP_RUNTIME_VERSION,
   })
   const moduleJsMap = buildPublishedSiteModuleJsMap(snapshot.site, registry)
 
@@ -134,12 +148,12 @@ export async function handleRowPreview(
       html: published.html,
       pageId: merged.id,
       slug: merged.slug,
+      path: syntheticUrl.pathname,
       siteId: snapshot.site.id,
-      cssBundle,
-      jsModuleIds: published.jsModuleIds.filter((id) => moduleJsMap.has(id)),
-      publishVersion: getPublishVersion(),
+      moduleScripts: resolveModuleScripts(published.jsModuleIds, moduleJsMap),
     },
     db,
+    'preview',
   )
 
   return new Response(finalHtml, {

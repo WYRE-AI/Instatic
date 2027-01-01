@@ -346,6 +346,48 @@ describe('publisher loop renderer', () => {
       expect(html).not.toContain('Project 1/p2-a')
       expect(html).not.toContain('Project 2/p1-a')
     })
+
+    it('iterates a multi-value sub-field of each repeater item', () => {
+      const page = makePage({
+        root: { moduleId: 'base.body', children: ['blocks'] },
+        blocks: {
+          moduleId: 'base.loop',
+          children: ['images'],
+          props: { sourceId: 'entry.field', filters: { fieldId: 'blocks' }, limit: 10 },
+        },
+        images: {
+          moduleId: 'base.loop',
+          children: ['card'],
+          props: { sourceId: 'entry.field', filters: { fieldId: 'images' }, limit: 10 },
+        },
+        card: {
+          moduleId: 'test.pair',
+          props: { parent: '', current: '' },
+          dynamicBindings: {
+            parent: { source: 'parentEntry', field: 'layout' },
+            current: { source: 'currentEntry', field: 'value' },
+          },
+        },
+      })
+      const caseStudy: LoopItem = {
+        id: 'case-study',
+        fields: {
+          title: 'Case study',
+          blocks: [
+            { id: 'b1', cells: { layout: 'Full-width', images: ['hero'] } },
+            { id: 'b2', cells: { layout: '2-col', images: ['left', 'right'] } },
+          ],
+        },
+      }
+      const html = publishPage(page, makeSite(), baseRegistry, {
+        templateContext: { entryStack: [caseStudy] },
+      }).html
+
+      expect(html).toContain('<p>Full-width/hero</p>')
+      expect(html).toContain('<p>2-col/left</p>')
+      expect(html).toContain('<p>2-col/right</p>')
+      expect(html).not.toContain('Full-width/left')
+    })
   })
 
   it('attaches data attrs and registers infinite mode', () => {
@@ -371,8 +413,20 @@ describe('publisher loop renderer', () => {
     expect(html).toContain('data-instatic-loop-mode="infinite"')
     expect(html).toContain('data-instatic-loop-has-more="true"')
     expect(html).toContain('data-instatic-loop-page-size="2"')
-    // Loop runtime script injected when at least one infinite loop exists
-    expect(html).toContain('/_instatic/assets/loop-runtime.js')
+    // Loop runtime script injected when at least one infinite loop exists.
+    // No version supplied: the URL carries no query.
+    expect(html).toContain('src="/_instatic/assets/loop-runtime.js" data-instatic-loop-endpoint=')
+
+    // The server supplies the runtime's content hash: the URL must carry it,
+    // so it moves when a CMS upgrade ships a new runtime.
+    const versioned = (loopRuntimeVersion: string) =>
+      publishPage(page, makeSite(), baseRegistry, {
+        loopData: new Map([['loop', loopDataWithMore(items, 2)]]),
+        loopRuntimeVersion,
+      }).html
+    expect(versioned('aaa')).toContain('src="/_instatic/assets/loop-runtime.js?v=aaa" data-instatic-loop-endpoint=')
+    expect(versioned('bbb')).toContain('src="/_instatic/assets/loop-runtime.js?v=bbb" data-instatic-loop-endpoint=')
+    expect(versioned('" onload="bad')).toContain('/_instatic/assets/loop-runtime.js?v=%22%20onload%3D%22bad"')
   })
 
   it('does not inject the loop runtime when no loop is infinite', () => {
@@ -391,5 +445,68 @@ describe('publisher loop renderer', () => {
     }).html
 
     expect(html).not.toContain('loop-runtime.js')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Author attributes on the wrapper
+// ---------------------------------------------------------------------------
+
+describe('publisher loop renderer — htmlAttributes', () => {
+  const items = [makeItem('1', 'one'), makeItem('2', 'two')]
+
+  function publishLoopWith(htmlAttributes: unknown): string {
+    const page = makePage({
+      root: { moduleId: 'base.body', children: ['loop'] },
+      loop: { moduleId: 'base.loop', children: ['card'], props: { htmlAttributes } },
+      card: {
+        moduleId: 'base.text',
+        props: { text: '' },
+        dynamicBindings: { text: { source: 'currentEntry', field: 'title' } },
+      },
+    })
+    return publishPage(page, makeSite(), baseRegistry, {
+      loopData: new Map([['loop', loopData(items)]]),
+    }).html
+  }
+
+  it('emits author attributes on the wrapper element', () => {
+    // A repeated list is exactly what a carousel / filter script addresses,
+    // and what a screen reader needs labelled.
+    const html = publishLoopWith({ role: 'list', 'aria-label': 'Members', 'data-marquee': 'slow' })
+    expect(html).toContain('role="list"')
+    expect(html).toContain('aria-label="Members"')
+    expect(html).toContain('data-marquee="slow"')
+  })
+
+  it('keeps the loop runtime bookkeeping when an author reuses the name', () => {
+    // The shared sanitiser reserves the `data-instatic-*` prefix, so the
+    // pagination and hole machinery cannot be redirected from the attributes
+    // panel — the author's value never reaches the tag at all.
+    const html = publishLoopWith({ 'data-instatic-loop': 'hijacked' })
+    expect(html).toContain('data-instatic-loop="loop"')
+    expect(html).not.toContain('hijacked')
+  })
+
+  it('drops values the attribute sanitiser rejects', () => {
+    const html = publishLoopWith({ onclick: 'alert(1)', href: 'javascript:alert(1)' })
+    expect(html).not.toContain('alert(1)')
+  })
+
+  it('escapes attribute values', () => {
+    const html = publishLoopWith({ 'data-label': '"><script>x</script>' })
+    expect(html).not.toContain('<script>x</script>')
+  })
+
+  it('adds nothing when no attributes are set', () => {
+    const page = makePage({
+      root: { moduleId: 'base.body', children: ['loop'] },
+      loop: { moduleId: 'base.loop', children: ['card'], props: {} },
+      card: { moduleId: 'base.text', props: { text: 'x' } },
+    })
+    const html = publishPage(page, makeSite(), baseRegistry, {
+      loopData: new Map([['loop', loopData(items)]]),
+    }).html
+    expect(html).toContain('<div data-instatic-loop="loop" data-instatic-loop-page="1">')
   })
 })

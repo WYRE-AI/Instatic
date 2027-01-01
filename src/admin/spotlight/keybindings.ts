@@ -142,7 +142,7 @@ export const KEYBINDINGS: ReadonlyArray<KeybindingDefinition> = [
     shortcut: { mac: '⌘⇧Z', win: 'Ctrl+Shift+Z' },
     ariaKeyshortcuts: isPlatformMac() ? 'Meta+Shift+Z' : 'Control+Shift+Z',
     match: (e) =>
-      (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && e.shiftKey,
+      (e.metaKey || e.ctrlKey) && ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key === 'y'),
     scope: 'editor',
     ignoreInEditableField: true,
   },
@@ -171,6 +171,24 @@ export const KEYBINDINGS: ReadonlyArray<KeybindingDefinition> = [
   },
 
   // ── Canvas + Layers tree (layer operations) ─────────────────────────────────
+
+  {
+    commandId: 'preview.toggleHandTool',
+    shortcut: { mac: 'H', win: 'H' },
+    ariaKeyshortcuts: 'H',
+    match: (e) => !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'h',
+    scope: 'canvas',
+    ignoreInEditableField: true,
+  },
+
+  {
+    commandId: 'preview.selectTool',
+    shortcut: { mac: 'V', win: 'V' },
+    ariaKeyshortcuts: 'V',
+    match: (e) => !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v',
+    scope: 'canvas',
+    ignoreInEditableField: true,
+  },
 
   {
     commandId: 'layers.duplicate',

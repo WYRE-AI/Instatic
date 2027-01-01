@@ -22,7 +22,7 @@
  * `./host/settingsSync.ts`.
  *
  * Plugin canvas-module packs (`entrypoints.modules`) now run inside their
- * own QuickJS-WASM sandbox (`server/plugins/modulePackVm.ts`) — render
+ * own QuickJS-WASM sandbox (`src/core/plugins/quickjs/modulePackVm.ts`) — render
  * functions are sync-evaluated in the VM per page node so a malicious or
  * buggy pack cannot reach the host's filesystem, env, or network without
  * going through the gated SDK surface.
@@ -41,16 +41,22 @@ import {
 } from '../repositories/plugins'
 import { disableSchedulesNotReclaimedSince } from '../repositories/pluginSchedules'
 import type { PluginManifest } from '@core/plugin-sdk'
-import { createModulePackVm, type ModulePackVm } from './modulePackVm'
+import { createModulePackVm, type SandboxedModulePack } from '@core/plugins/quickjs/modulePackVm'
+import { getWasmModule } from './quickjs/vm'
 import {
-  activateSandboxedPluginModulePack,
+  activatePluginModulePack,
   resetPluginModulePacks,
 } from '@core/plugins/modulePackLoader'
 import { jsonResponse } from '../http'
 import { hookBus } from '@core/plugins/hookBus'
+import { nestedPluginId } from '@core/plugins/namespaceOwnership'
+import { setQueuedMailOutcomeHandler } from '../mail/outcomes'
+import { syncPluginMailTemplates } from '../mail/pluginTemplates'
+import { announcePluginMailOutcome } from './host/handlers/mail'
 import { requireAuthenticatedUser, requireCapability } from '../auth/authz'
 import { clearPluginCrashCounter, setCrashRecoveryHandler } from './host/crashRecovery'
-import { setPluginWorkerDbClient } from './host/registry'
+import { assertPluginRunsOnThisHost, pluginHostIncompatibility } from './hostCompatibility'
+import { setPluginHostContext } from './host/registry'
 import {
   findPluginRouteAccess,
   loadPluginInWorker,
@@ -77,7 +83,7 @@ export { clearPluginCrashCounter }
 
 // Re-export the host's setter so the server entry point can wire in the
 // DbClient at boot before any request arrives.
-export { setPluginWorkerDbClient }
+export { setPluginHostContext }
 
 // Settings cache lives in `settingsCache.ts` — the cached record merges the
 // decrypted secret settings (plugin_secrets) over `plugin.settings`, and is
@@ -94,6 +100,7 @@ export { primePluginSettingsCache }
 
 interface ResolvedEntrypoint {
   entryPath: string
+  assetRootPath: string
 }
 
 function resolvePluginServerEntrypoint(
@@ -102,9 +109,11 @@ function resolvePluginServerEntrypoint(
 ): ResolvedEntrypoint | null {
   if (!manifest.assetBasePath || !manifest.entrypoints?.server) return null
   const relativeBase = manifest.assetBasePath.replace(/^\/uploads\/?/, '')
-  const entryPath = join(uploadsDir, relativeBase, manifest.entrypoints.server)
+  const assetRootPath = join(uploadsDir, relativeBase)
+  const entryPath = join(assetRootPath, manifest.entrypoints.server)
+  assertPathWithin(uploadsDir, assetRootPath)
   assertPathWithin(uploadsDir, entryPath)
-  return { entryPath }
+  return { entryPath, assetRootPath }
 }
 
 /**
@@ -112,17 +121,23 @@ function resolvePluginServerEntrypoint(
  * the plugin has no server entrypoint (declarative-only plugins are
  * skipped). Throws if the worker reports a load error so callers can
  * propagate the message into the lifecycle status row.
+ *
+ * Together with `loadPluginModulePack` this is the only way plugin code
+ * reaches a sandbox, so both refuse a plugin whose `minHostVersion` is newer
+ * than this Instatic (`PluginHostIncompatibleError`), whichever path asked.
  */
 export async function loadPluginServerEntrypoint(
   manifest: PluginManifest,
   uploadsDir?: string,
 ): Promise<boolean> {
+  assertPluginRunsOnThisHost(manifest)
   if (!uploadsDir) return false
   const resolved = resolvePluginServerEntrypoint(manifest, uploadsDir)
   if (!resolved) return false
   const result = await loadPluginInWorker({
     manifest,
     entryFileUrl: resolved.entryPath,
+    assetRootPath: resolved.assetRootPath,
     settings: getCachedPluginSettings(manifest.id),
   })
   if (!result.ok) {
@@ -193,13 +208,14 @@ export async function unloadPlugin(pluginId: string): Promise<void> {
 export async function loadPluginModulePack(
   manifest: PluginManifest,
   uploadsDir?: string,
-): Promise<ModulePackVm | null> {
+): Promise<SandboxedModulePack | null> {
+  assertPluginRunsOnThisHost(manifest)
   if (!uploadsDir || !manifest.assetBasePath || !manifest.entrypoints?.modules) return null
   const relativeBase = manifest.assetBasePath.replace(/^\/uploads\/?/, '')
   const entryPath = join(uploadsDir, relativeBase, manifest.entrypoints.modules)
   assertPathWithin(uploadsDir, entryPath)
   const packSource = await readFile(entryPath, 'utf-8')
-  return await createModulePackVm({ pluginId: manifest.id, packSource })
+  return createModulePackVm({ wasm: await getWasmModule(), pluginId: manifest.id, packSource })
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +257,10 @@ export async function handleServerPluginRuntimeRequest(
     case 'public':
       user = null
       break
+    case 'member':
+      // Member routes live on the public plugin mount (`publicRoutes.ts`),
+      // where the host can resolve the site member. Here it does not exist.
+      return jsonResponse({ error: 'Plugin route not found' }, { status: 404 })
   }
 
   return await runRouteInWorker({
@@ -251,6 +271,9 @@ export async function handleServerPluginRuntimeRequest(
     user: user
       ? { id: user.id, email: user.email, capabilities: user.capabilities }
       : null,
+    // The admin mount never identifies a site member.
+    member: null,
+    app: null,
   })
 }
 
@@ -262,6 +285,10 @@ export async function handleServerPluginRuntimeRequest(
  * Re-load + re-activate a single plugin from disk. Used by the crash
  * recovery handler (after a worker auto-respawn) and by the manual
  * "Restart Plugin" admin endpoint.
+ *
+ * Throws `PluginHostIncompatibleError` for a plugin that needs a newer
+ * Instatic, also when it has no code to load, so a restart never reports a
+ * plugin as running that this release must not run.
  */
 export async function reloadAndActivatePlugin(
   db: DbClient,
@@ -279,6 +306,7 @@ export async function reloadAndActivatePlugin(
     ...plugin.manifest,
     grantedPermissions: plugin.grantedPermissions,
   }
+  assertPluginRunsOnThisHost(manifest)
   if (!manifest.assetBasePath) return
   // Refresh the in-memory settings cache from the canonical rows (including
   // decrypted secrets) before the worker mirror gets seeded — keeps the
@@ -359,13 +387,45 @@ function registerCrashRecoveryHandler(db: DbClient, uploadsDir: string): void {
         occurredAt: new Date().toISOString(),
       })
     } catch (err) {
-      // Re-activation itself failed. The next round-trip will record this
-      // as another crash event via the worker's normal error path; if the
-      // failure is repeatable the budget will be exceeded and the plugin
-      // will park in error state on its own. Log here for ops visibility.
+      // Re-activation itself failed. `activate` may have registered routes
+      // and hooks before it threw, and the plugin's row still said `active`.
+      // Unload what is left and say so in its status, as a failed activation
+      // does, so status and behaviour agree.
       console.error(`[plugin:${pluginId}] auto-respawn re-activation failed:`, err)
+      try {
+        await unloadPluginInWorker(pluginId)
+      } catch (unloadErr) {
+        console.error(`[plugin:${pluginId}] unload after a failed re-activation failed:`, unloadErr)
+      }
+      await setPluginLifecycleStatus(
+        db,
+        pluginId,
+        'error',
+        `Could not restart after a crash: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
   })
+}
+
+/**
+ * Installs made before nested plugin ids were refused may hold a pair such as
+ * `acme.vault` and `acme.vault.x`. They keep running (registration checks
+ * ownership exactly), but the owner should know: one of them has to go or be
+ * re-issued under another id.
+ */
+function warnAboutNestedPluginIds(pluginIds: string[]): void {
+  const reported = new Set<string>()
+  for (const pluginId of pluginIds) {
+    const other = nestedPluginId(pluginId, pluginIds)
+    if (!other) continue
+    const pair = [pluginId, other].sort().join(' / ')
+    if (reported.has(pair)) continue
+    reported.add(pair)
+    console.warn(
+      `[plugins] installed plugin ids nest: ${pair}. Their namespaces overlap; ` +
+        'such a pair can no longer be installed. Remove one, or re-issue it under an id that does not nest.',
+    )
+  }
 }
 
 export async function activateInstalledServerPlugins(
@@ -377,7 +437,7 @@ export async function activateInstalledServerPlugins(
   // Make sure the worker host can reach the DbClient — required before any
   // worker-initiated `cms.storage.*` round-trip lands. Idempotent; safe to
   // call on every boot.
-  setPluginWorkerDbClient(db)
+  setPluginHostContext({ db, uploadsDir })
   registerCrashRecoveryHandler(db, uploadsDir)
 
   // Reset existing in-process state so a re-bind (from `bun --watch`
@@ -386,6 +446,11 @@ export async function activateInstalledServerPlugins(
   await resetPluginWorker()
   resetPluginModulePacks()
   hookBus.reset()
+  // Email templates are NOT cleared here: mail other plugins have waiting
+  // must still find its template while everything reloads. They are brought
+  // in line with the database, one plugin at a time, at the end.
+  // A plugin hears what became of the email it queued, and only its own.
+  setQueuedMailOutcomeHandler(announcePluginMailOutcome)
 
   // Start the scheduler tick. Idempotent — a re-bind with the same
   // process keeps the existing interval pointed at the same DbClient.
@@ -401,6 +466,7 @@ export async function activateInstalledServerPlugins(
   startPublishScheduler(db, uploadsDir)
 
   const results = await listInstalledPlugins(db)
+  warnAboutNestedPluginIds(results.map((result) => (result.kind === 'ok' ? result.plugin.id : result.id)))
   for (const result of results) {
     // Phase: manifest-validation — the stored manifest_json failed to parse.
     // Mark the plugin as broken in the DB so the admin UI surfaces the error,
@@ -422,6 +488,25 @@ export async function activateInstalledServerPlugins(
       ...plugin.manifest,
       grantedPermissions: plugin.grantedPermissions,
     }
+
+    // Phase: host-version — the plugin states a `minHostVersion` newer than
+    // this Instatic. Its manifest is fine, so it is not "broken": nothing is
+    // loaded and nothing is removed, and the row says what to update. Every
+    // boot asks again, so once Instatic is updated the plugin loads and the
+    // error clears below like any other boot error.
+    const incompatibility = pluginHostIncompatibility(manifest)
+    if (incompatibility) {
+      console.warn(`[plugin:${manifest.id}] not loaded: ${incompatibility}`)
+      // The worker reset above leaves the host's record of a plugin that was
+      // loaded earlier in this process (its routes and hooks). Drop it.
+      await unloadPlugin(manifest.id)
+      try {
+        await setPluginLifecycleStatus(db, manifest.id, 'error', incompatibility)
+      } catch (dbErr) {
+        console.error(`[plugin:${manifest.id}] failed to persist boot host-version error:`, dbErr)
+      }
+      continue
+    }
     if (!manifest.assetBasePath) continue
 
     // Settings cache must be populated BEFORE the worker loads the plugin
@@ -430,6 +515,7 @@ export async function activateInstalledServerPlugins(
     // which plugin code may consult synchronously during `activate()`.
     await primePluginSettingsCache(db, plugin)
 
+    let bootSucceeded = true
     // Phase: module-pack-load — registers canvas modules in the host registry
     // so server-rendered (publisher) and editor-rendered (canvas) pages can
     // use them immediately.  Failure is isolated: the server entrypoint can
@@ -440,8 +526,10 @@ export async function activateInstalledServerPlugins(
     ) {
       try {
         const pack = await loadPluginModulePack(manifest, uploadsDir)
-        if (pack) activateSandboxedPluginModulePack(manifest, pack)
+        if (pack) activatePluginModulePack(manifest, pack)
+        else bootSucceeded = false
       } catch (err) {
+        bootSucceeded = false
         const message = err instanceof Error ? err.message : 'Module pack load failed'
         console.error(`[plugin:${manifest.id}] boot module-pack-load failed: ${message}`)
         try {
@@ -457,7 +545,9 @@ export async function activateInstalledServerPlugins(
       try {
         const loaded = await loadPluginServerEntrypoint(manifest, uploadsDir)
         if (loaded) await runPluginLifecycle(db, manifest.id, 'activate')
+        else bootSucceeded = false
       } catch (err) {
+        bootSucceeded = false
         const message = err instanceof Error ? err.message : 'Server entrypoint activation failed'
         console.error(`[plugin:${manifest.id}] boot server-entrypoint failed: ${message}`)
         try {
@@ -467,5 +557,9 @@ export async function activateInstalledServerPlugins(
         }
       }
     }
+    if (bootSucceeded && plugin.lifecycleStatus === 'error') {
+      await setPluginLifecycleStatus(db, manifest.id, 'active')
+    }
   }
+  await syncPluginMailTemplates(db)
 }

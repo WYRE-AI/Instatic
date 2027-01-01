@@ -6,9 +6,11 @@
  * `cms.content.*` permission family is enforced CENTRALLY in `apiDispatch.ts`
  * (driven by `TARGET_PERMISSIONS`) before any handler runs, so each handler:
  *
- *   1. Calls `assertContentTableAccess` — enforces the manifest's
- *      `contentAccess[]` allowlist for the targeted table + mode (this is the
- *      per-table check the central permission gate cannot express).
+ *   1. Resolves the targeted table, then decides with `pluginHasContentTableAccess` —
+ *      enforces the manifest's `contentAccess[]` allowlist for that table +
+ *      mode (this is the per-table check the central permission gate cannot
+ *      express). An entry matches by exact slug, or via the `@own-created`
+ *      marker when the table's `createdByPluginId` is this plugin.
  *   2. Delegates to a repository function in `server/repositories/data/`.
  *   3. Emits the matching `content.entry.*` hook event so plugins can react.
  *   4. Replies via `replyApiOk` / lets the dispatcher's try/catch reply
@@ -21,10 +23,9 @@
 import type { ApiCallFor } from '../../protocol/apiCallSchema'
 import type { ContentTableSummary, PublishedSnapshot } from '@core/plugin-sdk/contentSchemas'
 import type { DataRow, DataTable } from '@core/data/schemas'
-import { parsePageNodeTree } from '@core/page-tree'
-import { readPageTree, mutatePageTree } from '../../../ai/content/treeService'
-import { hookBus } from '@core/plugins/hookBus'
+import type { ContentAccessMode } from '@core/plugin-sdk'
 import {
+  listDataTables,
   listDataTablesWithCounts,
   getDataTable,
   createDataTable,
@@ -40,15 +41,20 @@ import {
   saveDataRowDraftMany,
   softDeleteDataRow,
   softDeleteDataRowMany,
-  updateDataRowTable,
   scheduleDataRowPublish,
 } from '../../../repositories/data'
-import { publishDataRow } from '../../../publish/publishRow'
+import { publishDataRow, retractDataRowArtefacts, retractDataRowArtefactsMany } from '../../../publish/publishRow'
 import { republishAllPages } from '../../../publish/republish'
 import { bumpPublishVersionSerialized } from '../../../publish/publishState'
-import { applyContentEntryCellsFilter } from '../../../publish/contentEvents'
+import {
+  announceEntryCreated,
+  announceEntryDeleted,
+  announceEntryUpdated,
+  applyContentEntryCellsFilter,
+} from '../../../publish/contentEvents'
 import type { DbClient } from '../../../db/client'
-import { assertContentTableAccess } from '../registry'
+import { pluginHasContentTableAccess } from '../registry'
+import { isUniqueViolation } from '../../../db/errors'
 import { buildContentTableIdLookup, pluginContentFieldsToDataFields } from '../contentFieldMapping'
 import {
   buildTableSlugLookup,
@@ -59,39 +65,69 @@ import {
   tableSummary,
 } from './contentProjection'
 import { replyApiOk } from '../apiReplies'
+import { cellsWithSlug } from '@core/data/cells'
 import type { HostPluginRecord } from '../types'
+import { MAIN_SCOPE } from '../../../branches/scope'
+import { keepPageStructuralCells, newPageStructuralCells } from '../../../writePolicy/pageStructuralCells'
 
 // Projection helpers (DB → wire shapes) live in `contentProjection.ts`.
-
-// ---------------------------------------------------------------------------
-// Hook emission — actor-attributed `content.entry.*` events
-// ---------------------------------------------------------------------------
 
 interface PluginActor {
   kind: 'plugin'
   pluginId: string
 }
 
-async function emitEntryCreated(tableSlug: string, entryId: string, actor: PluginActor): Promise<void> {
-  await hookBus.emit('content.entry.created', { tableSlug, entryId, actor })
-}
-
-async function emitEntryUpdated(
+/**
+ * The table a per-table call names, if the plugin may use `mode` on it.
+ *
+ * One refusal for a table that does not exist and for one outside the
+ * plugin's grant (the permission for the mode, and a `contentAccess` entry
+ * declaring it): a call cannot be used to find out which tables exist.
+ */
+async function tableFor(
+  entry: HostPluginRecord,
+  db: DbClient,
   tableSlug: string,
-  entryId: string,
-  changedFieldIds: string[],
-  actor: PluginActor,
-): Promise<void> {
-  await hookBus.emit('content.entry.updated', {
-    tableSlug,
-    entryId,
-    changedFieldIds,
-    actor,
-  })
+  mode: ContentAccessMode,
+): Promise<DataTable> {
+  const table = await resolveTableBySlug(db, tableSlug).catch(() => null)
+  if (!table || !pluginHasContentTableAccess(entry, table, [mode])) {
+    throw new Error(
+      `Plugin "${entry.manifest.id}" has no "${mode}" access to a table "${tableSlug}": ` +
+        'it does not exist, or the granted permissions and contentAccess do not cover it.',
+    )
+  }
+  return table
 }
 
-async function emitEntryDeleted(tableSlug: string, entryId: string, actor: PluginActor): Promise<void> {
-  await hookBus.emit('content.entry.deleted', { tableSlug, entryId, actor })
+/**
+ * The entry a write or publish call is answered with. A plugin that may
+ * change a table without reading it is told the entry exists, where and in
+ * what state, and nothing of its cells (not those already there, and not
+ * what other plugins' filters made of the ones it sent) nor who wrote it.
+ */
+function entryReply(entry: HostPluginRecord, table: DataTable, row: DataRow): ReturnType<typeof rowToEntry> {
+  const projected = rowToEntry(row, table.slug)
+  return pluginHasContentTableAccess(entry, table, ['read'])
+    ? projected
+    : { ...projected, cells: {}, authorUserId: null }
+}
+
+/**
+ * Run a write that can collide on the table's unique slug, and name the
+ * collision. The driver's own message names the index and its columns, which
+ * is no answer to give a plugin.
+ */
+async function namingSlugConflicts<T>(table: DataTable, slug: string | undefined, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write()
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err
+    throw new Error(
+      slug ? `The slug "${slug}" is already used in table "${table.slug}".` : `A slug is already used in table "${table.slug}".`,
+      { cause: err },
+    )
+  }
 }
 
 /** Diff two cell-bags by key. Falls back to whole-object compare per key. */
@@ -122,10 +158,10 @@ export async function handleContentTablesList(
   entry: HostPluginRecord,
   db: DbClient,
 ): Promise<void> {
-  const allowedSlugs = new Set((entry.manifest.contentAccess ?? []).map((e) => e.table))
-  const tables = await listDataTablesWithCounts(db)
+  const tables = await listDataTablesWithCounts(db, MAIN_SCOPE)
   const summaries: ContentTableSummary[] = tables
-    .filter((t) => allowedSlugs.has(t.slug))
+    // Listing a table tells its name, shape and size: that is reading it.
+    .filter((t) => pluginHasContentTableAccess(entry, t, ['read']))
     .map((t) => tableSummary(t, t.rowCount))
   replyApiOk(msg.pluginId, msg.correlationId, summaries)
 }
@@ -136,9 +172,10 @@ export async function handleContentTablesGet(
   db: DbClient,
 ): Promise<void> {
   const [slug] = msg.args
-  assertContentTableAccess(entry, slug, 'read')
   const table = await resolveTableBySlug(db, slug).catch(() => null)
-  if (!table) {
+  // One answer for "no such table" and "not yours to read": a plugin does
+  // not learn which tables exist beyond its grant.
+  if (!table || !pluginHasContentTableAccess(entry, table, ['read'])) {
     replyApiOk(msg.pluginId, msg.correlationId, null)
     return
   }
@@ -146,7 +183,7 @@ export async function handleContentTablesGet(
   // projection needs — no per-table COUNT subselects for tables we don't
   // return.
   const [rowCount, slugLookup] = await Promise.all([
-    countDataRows(db, table.id),
+    countDataRows(db, MAIN_SCOPE, table.id),
     buildTableSlugLookup(db),
   ])
   replyApiOk(
@@ -171,7 +208,10 @@ export async function handleContentTablesCreate(
     ? await buildContentTableIdLookup(db)
     : new Map<string, string>()
   const fields = pluginContentFieldsToDataFields(input.fields ?? [], tableIdBySlug)
-  const created = await createDataTable(db, {
+  // Record the creator so the manifest's `@own-created` contentAccess marker
+  // can grant this plugin entry access to the table afterwards. The id comes
+  // from the host-authenticated worker identity, never from plugin input.
+  const created = await createDataTable(db, MAIN_SCOPE, {
     name: input.name,
     slug: input.slug,
     kind: input.kind ?? 'data',
@@ -180,6 +220,7 @@ export async function handleContentTablesCreate(
     pluralLabel: input.pluralLabel,
     primaryFieldId: input.primaryFieldId ?? 'title',
     fields,
+    createdByPluginId: msg.pluginId,
   })
   const slugLookup = await buildTableSlugLookup(db)
   replyApiOk(msg.pluginId, msg.correlationId, tableSchema(created, 0, slugLookup))
@@ -195,9 +236,8 @@ export async function handleContentEntriesList(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, options] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'read')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const result = await listDataRowsWithFilter(db, table.id, options)
+  const table = await tableFor(entry, db, tableSlug, 'read')
+  const result = await listDataRowsWithFilter(db, MAIN_SCOPE, table.id, options)
   replyApiOk(msg.pluginId, msg.correlationId, {
     entries: result.rows.map((r) => rowToEntry(r, tableSlug)),
     totalCount: result.totalCount,
@@ -210,9 +250,8 @@ export async function handleContentEntriesGet(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, entryId] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'read')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const row = await getDataRow(db, entryId)
+  const table = await tableFor(entry, db, tableSlug, 'read')
+  const row = await getDataRow(db, MAIN_SCOPE, entryId)
   if (!row || row.tableId !== table.id) {
     replyApiOk(msg.pluginId, msg.correlationId, null)
     return
@@ -226,9 +265,8 @@ export async function handleContentEntriesGetBySlug(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, slug] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'read')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const row = await getDataRowBySlug(db, table.id, slug)
+  const table = await tableFor(entry, db, tableSlug, 'read')
+  const row = await getDataRowBySlug(db, MAIN_SCOPE, table.id, slug)
   replyApiOk(msg.pluginId, msg.correlationId, row ? rowToEntry(row, tableSlug) : null)
 }
 
@@ -238,23 +276,21 @@ export async function handleContentEntriesCreate(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, input] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'write')
-  const table = await resolveTableBySlug(db, tableSlug)
+  const table = await tableFor(entry, db, tableSlug, 'write')
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
-  const cells = await applyContentEntryCellsFilter(input.cells, {
-    tableSlug,
+  // A plugin may create a page, not set how it is indexed.
+  const cells = newPageStructuralCells(table.id, await applyContentEntryCellsFilter(input.cells, {
+    scope: MAIN_SCOPE,
+    table,
     entryId: 'new',
     actor,
-  })
+  }))
   const slug = input.slug ?? denormalizeSlug(table, cells)
-  const created = await createDataRow(
-    db,
-    { tableId: table.id, cells, slug },
-    null,
-    msg.pluginId,
+  const created = await namingSlugConflicts(table, slug, () =>
+    createDataRow(db, MAIN_SCOPE, { tableId: table.id, cells: cellsWithSlug(table, cells, slug), slug }, null, msg.pluginId),
   )
-  await emitEntryCreated(tableSlug, created.id, actor)
-  replyApiOk(msg.pluginId, msg.correlationId, rowToEntry(created, tableSlug))
+  await announceEntryCreated(table, created.id, actor)
+  replyApiOk(msg.pluginId, msg.correlationId, entryReply(entry, table, created))
 }
 
 export async function handleContentEntriesUpdate(
@@ -263,55 +299,67 @@ export async function handleContentEntriesUpdate(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, entryId, patch] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'write')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const existing = await getDataRow(db, entryId)
+  const table = await tableFor(entry, db, tableSlug, 'write')
+  const existing = await getDataRow(db, MAIN_SCOPE, entryId)
   if (!existing || existing.tableId !== table.id) {
     throw new Error(`Entry "${entryId}" not found in table "${tableSlug}"`)
   }
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
   const mergedCells = patch.cells ? { ...existing.cells, ...patch.cells } : existing.cells
   const filteredCells = await applyContentEntryCellsFilter(mergedCells, {
-    tableSlug,
+    scope: MAIN_SCOPE,
+    table,
     entryId,
     actor,
   })
-  const changedIds = diffCells(existing.cells, filteredCells)
   // `denormalizeSlug` returns '' for tables without a slug field (or when the
   // slug cell is cleared); fall back to the existing slug so an update never
   // silently blanks the row's public path.
-  const nextSlug = patch.slug ?? denormalizeSlug(table, filteredCells)
-  const updated = await saveDataRowDraft(
-    db,
-    entryId,
-    { cells: filteredCells, slug: nextSlug || existing.slug },
-    null,
-    msg.pluginId,
+  const slug = (patch.slug ?? denormalizeSlug(table, filteredCells)) || existing.slug
+  const changedIds = diffCells(existing.cells, cellsWithSlug(table, filteredCells, slug))
+  const updated = await namingSlugConflicts(table, slug, () =>
+    saveDataRowDraft(
+      db,
+      MAIN_SCOPE,
+      entryId,
+      // A plugin edits a page's content; the page's access rule and head settings stay as stored.
+      { cells: cellsWithSlug(table, keepPageStructuralCells(existing, filteredCells), slug), slug },
+      null,
+      msg.pluginId,
+    ),
   )
   if (!updated) throw new Error(`Entry "${entryId}" could not be updated`)
   if (changedIds.length > 0) {
-    await emitEntryUpdated(tableSlug, entryId, changedIds, actor)
+    await announceEntryUpdated(table, entryId, changedIds, actor)
   }
-  replyApiOk(msg.pluginId, msg.correlationId, rowToEntry(updated, tableSlug))
+  replyApiOk(msg.pluginId, msg.correlationId, entryReply(entry, table, updated))
 }
 
 export async function handleContentEntriesDelete(
   msg: ApiCallFor<'cms.content.entries.delete'>,
   entry: HostPluginRecord,
   db: DbClient,
+  uploadsDir: string | undefined,
 ): Promise<void> {
   const [tableSlug, entryId] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'delete')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const existing = await getDataRow(db, entryId)
+  const table = await tableFor(entry, db, tableSlug, 'delete')
+  const existing = await getDataRow(db, MAIN_SCOPE, entryId)
   if (!existing || existing.tableId !== table.id) {
     throw new Error(`Entry "${entryId}" not found in table "${tableSlug}"`)
   }
-  const deleted = await softDeleteDataRow(db, entryId)
+  const deleted = await softDeleteDataRow(db, MAIN_SCOPE, entryId)
   if (deleted) {
+    const wasPublished = deleted.status === 'published'
+    // Layer A reads the baked slot with no DB awareness: drop the row's own
+    // page and, when it was public, the baked pages that list its table.
+    if (uploadsDir) {
+      await retractDataRowArtefacts(db, uploadsDir, deleted, { wasPublished }).catch((err) => {
+        console.error(`[plugin:${msg.pluginId}] failed to remove artefacts for deleted entry`, entryId, err)
+      })
+    }
     // A published row's route is retracted — invalidate the render cache.
-    if (deleted.status === 'published') await bumpPublishVersionSerialized()
-    await emitEntryDeleted(tableSlug, entryId, { kind: 'plugin', pluginId: msg.pluginId })
+    if (wasPublished) await bumpPublishVersionSerialized()
+    await announceEntryDeleted(table, entryId, { kind: 'plugin', pluginId: msg.pluginId })
   }
   replyApiOk(msg.pluginId, msg.correlationId, undefined)
 }
@@ -320,48 +368,27 @@ export async function handleContentEntriesPublish(
   msg: ApiCallFor<'cms.content.entries.publish'>,
   entry: HostPluginRecord,
   db: DbClient,
+  uploadsDir: string | undefined,
 ): Promise<void> {
   const [tableSlug, entryId, options] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'publish')
-  const table = await resolveTableBySlug(db, tableSlug)
-  const existing = await getDataRow(db, entryId)
+  const table = await tableFor(entry, db, tableSlug, 'publish')
+  const existing = await getDataRow(db, MAIN_SCOPE, entryId)
   if (!existing || existing.tableId !== table.id) {
     throw new Error(`Entry "${entryId}" not found in table "${tableSlug}"`)
   }
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
 
   if (options.scheduledFor) {
-    const scheduled = await scheduleDataRowPublish(db, entryId, options.scheduledFor, null)
+    const scheduled = await scheduleDataRowPublish(db, MAIN_SCOPE, entryId, options.scheduledFor, null)
     if (!scheduled) throw new Error(`Entry "${entryId}" could not be scheduled`)
-    await emitEntryUpdated(tableSlug, entryId, ['status'], actor)
-    replyApiOk(msg.pluginId, msg.correlationId, rowToEntry(scheduled, tableSlug))
+    await announceEntryUpdated(table, entryId, ['status'], actor)
+    replyApiOk(msg.pluginId, msg.correlationId, entryReply(entry, table, scheduled))
     return
   }
 
-  const result = await publishDataRow(db, entryId, null)
-  await emitEntryUpdated(tableSlug, entryId, ['status'], actor)
-  replyApiOk(msg.pluginId, msg.correlationId, rowToEntry(result.row, tableSlug))
-}
-
-export async function handleContentEntriesMoveTable(
-  msg: ApiCallFor<'cms.content.entries.moveTable'>,
-  entry: HostPluginRecord,
-  db: DbClient,
-): Promise<void> {
-  const [tableSlug, entryId, targetSlug] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'write')
-  assertContentTableAccess(entry, targetSlug, 'write')
-  const source = await resolveTableBySlug(db, tableSlug)
-  const target = await resolveTableBySlug(db, targetSlug)
-  const existing = await getDataRow(db, entryId)
-  if (!existing || existing.tableId !== source.id) {
-    throw new Error(`Entry "${entryId}" not found in table "${tableSlug}"`)
-  }
-  const result = await updateDataRowTable(db, entryId, target.id, null)
-  if (!result.ok) throw new Error(`moveToTable failed: ${result.reason}`)
-  const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
-  await emitEntryUpdated(tableSlug, entryId, ['tableId'], actor)
-  replyApiOk(msg.pluginId, msg.correlationId, rowToEntry(result.row, targetSlug))
+  const result = await publishDataRow(db, entryId, null, uploadsDir)
+  await announceEntryUpdated(table, entryId, ['status'], actor)
+  replyApiOk(msg.pluginId, msg.correlationId, entryReply(entry, table, result.row))
 }
 
 // ── Bulk ─────────────────────────────────────────────────────────────────
@@ -372,22 +399,23 @@ export async function handleContentEntriesCreateMany(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, inputs] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'write')
-  const table = await resolveTableBySlug(db, tableSlug)
+  const table = await tableFor(entry, db, tableSlug, 'write')
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
   // Apply the cells filter per-input before the transaction. The filter
   // runs INSIDE the same plugin's worker; running it inside the per-row
   // transaction would tie up the DB connection.
   const prepared = await Promise.all(inputs.map(async (input) => {
-    const cells = await applyContentEntryCellsFilter(input.cells, { tableSlug, entryId: 'new', actor })
+    const cells = newPageStructuralCells(table.id, await applyContentEntryCellsFilter(input.cells, { scope: MAIN_SCOPE, table, entryId: 'new', actor }))
     const slug = input.slug ?? denormalizeSlug(table, cells)
-    return { tableId: table.id, cells, slug }
+    return { tableId: table.id, cells: cellsWithSlug(table, cells, slug), slug }
   }))
-  const created = await createDataRowMany(db, prepared, null, msg.pluginId)
+  const created = await namingSlugConflicts(table, undefined, () =>
+    createDataRowMany(db, MAIN_SCOPE, prepared, null, msg.pluginId),
+  )
   for (const row of created) {
-    await emitEntryCreated(tableSlug, row.id, actor)
+    await announceEntryCreated(table, row.id, actor)
   }
-  replyApiOk(msg.pluginId, msg.correlationId, created.map((r) => rowToEntry(r, tableSlug)))
+  replyApiOk(msg.pluginId, msg.correlationId, created.map((r) => entryReply(entry, table, r)))
 }
 
 export async function handleContentEntriesUpdateMany(
@@ -396,14 +424,13 @@ export async function handleContentEntriesUpdateMany(
   db: DbClient,
 ): Promise<void> {
   const [tableSlug, updates] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'write')
-  const table = await resolveTableBySlug(db, tableSlug)
+  const table = await tableFor(entry, db, tableSlug, 'write')
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
 
   // Read every targeted row in ONE IN-list query, then apply filter + diff
   // per-row before the transaction. Iterating `updates` in input order
   // preserves the first-bad-id error semantics of the old per-row reads.
-  const existingRows = await getDataRowMany(db, updates.map((u) => u.id))
+  const existingRows = await getDataRowMany(db, MAIN_SCOPE, updates.map((u) => u.id))
   const existingById = new Map(existingRows.map((row) => [row.id, row]))
   const prepared: Array<{ id: string; input: { cells: Record<string, unknown>; slug: string }; changedIds: string[] }> = []
   for (const { id, patch } of updates) {
@@ -413,44 +440,48 @@ export async function handleContentEntriesUpdateMany(
     }
     const mergedCells = patch.cells ? { ...existing.cells, ...patch.cells } : existing.cells
     const filteredCells = await applyContentEntryCellsFilter(mergedCells, {
-      tableSlug,
+      scope: MAIN_SCOPE,
+      table,
       entryId: id,
       actor,
     })
-    const changedIds = diffCells(existing.cells, filteredCells)
-    const nextSlug = patch.slug ?? denormalizeSlug(table, filteredCells)
+    const slug = (patch.slug ?? denormalizeSlug(table, filteredCells)) || existing.slug
+    const changedIds = diffCells(existing.cells, cellsWithSlug(table, filteredCells, slug))
     prepared.push({
       id,
-      input: { cells: filteredCells, slug: nextSlug || existing.slug },
+      input: { cells: cellsWithSlug(table, keepPageStructuralCells(existing, filteredCells), slug), slug },
       changedIds,
     })
   }
-  const updated = await saveDataRowDraftMany(
-    db,
-    prepared.map((p) => ({ id: p.id, input: p.input })),
-    null,
-    msg.pluginId,
+  const updated = await namingSlugConflicts(table, undefined, () =>
+    saveDataRowDraftMany(
+      db,
+      MAIN_SCOPE,
+      prepared.map((p) => ({ id: p.id, input: p.input })),
+      null,
+      msg.pluginId,
+    ),
   )
   for (const p of prepared) {
     if (p.changedIds.length > 0) {
-      await emitEntryUpdated(tableSlug, p.id, p.changedIds, actor)
+      await announceEntryUpdated(table, p.id, p.changedIds, actor)
     }
   }
-  replyApiOk(msg.pluginId, msg.correlationId, updated.map((r) => rowToEntry(r, tableSlug)))
+  replyApiOk(msg.pluginId, msg.correlationId, updated.map((r) => entryReply(entry, table, r)))
 }
 
 export async function handleContentEntriesDeleteMany(
   msg: ApiCallFor<'cms.content.entries.deleteMany'>,
   entry: HostPluginRecord,
   db: DbClient,
+  uploadsDir: string | undefined,
 ): Promise<void> {
   const [tableSlug, ids] = msg.args
-  assertContentTableAccess(entry, tableSlug, 'delete')
-  const table = await resolveTableBySlug(db, tableSlug)
+  const table = await tableFor(entry, db, tableSlug, 'delete')
   // Validate every id belongs to this table BEFORE the transaction so a
   // bad id aborts cleanly without partially-applied deletes. One IN-list
   // read for the whole batch; input order preserves first-bad-id errors.
-  const rows = await getDataRowMany(db, ids)
+  const rows = await getDataRowMany(db, MAIN_SCOPE, ids)
   const rowsById = new Map(rows.map((row) => [row.id, row]))
   for (const id of ids) {
     const row = rowsById.get(id)
@@ -458,104 +489,23 @@ export async function handleContentEntriesDeleteMany(
       throw new Error(`Entry "${id}" not found in table "${tableSlug}"`)
     }
   }
-  const result = await softDeleteDataRowMany(db, ids, null)
+  const result = await softDeleteDataRowMany(db, MAIN_SCOPE, ids, null)
+  // Layer A mirror of the cache invalidation below: the deleted rows' own
+  // baked pages go, and so do the baked pages that listed the published ones.
+  if (uploadsDir) {
+    const retracted = rows.map((row) => ({ ...row, wasPublished: row.status === 'published' }))
+    await retractDataRowArtefactsMany(db, uploadsDir, retracted).catch((err) => {
+      console.error(`[plugin:${msg.pluginId}] failed to remove artefacts for deleted entries`, err)
+    })
+  }
   // Published rows' routes were retracted — one cache invalidation per batch.
   if (result.publishedDeleted > 0) await bumpPublishVersionSerialized()
   const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
   for (const id of ids) {
-    await emitEntryDeleted(tableSlug, id, actor)
+    await announceEntryDeleted(table, id, actor)
   }
   // Reply shape is part of the plugin API — only `deleted` is exposed.
   replyApiOk(msg.pluginId, msg.correlationId, { deleted: result.deleted })
-}
-
-// ---------------------------------------------------------------------------
-// Tree — read / mutate / replace
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the table + row + field meta needed for any `tree.*` call.
- * Throws if the entry doesn't exist, the field doesn't exist, or the
- * field isn't a `pageTree`-typed cell.
- */
-async function resolvePageTreeField(
-  db: DbClient,
-  entryId: string,
-  fieldId: string,
-): Promise<{ row: DataRow; table: DataTable }> {
-  const row = await getDataRow(db, entryId)
-  if (!row) throw new Error(`Entry "${entryId}" not found`)
-  const table = await getDataTable(db, row.tableId)
-  if (!table) throw new Error(`Table for entry "${entryId}" missing`)
-  const field = table.fields.find((f) => f.id === fieldId)
-  if (!field) throw new Error(`Field "${fieldId}" not found on table "${table.slug}"`)
-  if (field.type !== 'pageTree') {
-    throw new Error(`Field "${fieldId}" on table "${table.slug}" is not a pageTree field`)
-  }
-  return { row, table }
-}
-
-export async function handleContentTreeRead(
-  msg: ApiCallFor<'cms.content.tree.read'>,
-  entry: HostPluginRecord,
-  db: DbClient,
-): Promise<void> {
-  const [entryId, fieldId] = msg.args
-  const tree = await readPageTree(db, entryId, fieldId, {
-    assertAccess: (table) => assertContentTableAccess(entry, table.slug, 'read'),
-  })
-  replyApiOk(msg.pluginId, msg.correlationId, tree)
-}
-
-export async function handleContentTreeMutate(
-  msg: ApiCallFor<'cms.content.tree.mutate'>,
-  entry: HostPluginRecord,
-  db: DbClient,
-): Promise<void> {
-  const [entryId, fieldId, operations] = msg.args
-  // Delegate to the shared, actor-agnostic page-tree service. The per-table
-  // manifest allowlist is plugin-specific, so it stays here and is injected
-  // via `assertAccess`.
-  const { tree, affectedNodeIds } = await mutatePageTree(
-    db,
-    entryId,
-    fieldId,
-    operations,
-    { kind: 'plugin', pluginId: msg.pluginId },
-    { assertAccess: (table) => assertContentTableAccess(entry, table.slug, 'write') },
-  )
-  replyApiOk(msg.pluginId, msg.correlationId, { tree, affectedNodeIds })
-}
-
-export async function handleContentTreeReplace(
-  msg: ApiCallFor<'cms.content.tree.replace'>,
-  entry: HostPluginRecord,
-  db: DbClient,
-): Promise<void> {
-  const [entryId, fieldId, replacement] = msg.args
-  const { row, table } = await resolvePageTreeField(db, entryId, fieldId)
-  assertContentTableAccess(entry, table.slug, 'write')
-
-  const replacementTree = parsePageNodeTree(
-    replacement,
-    `entry "${entryId}" field "${fieldId}" replacement`,
-  )
-
-  const actor: PluginActor = { kind: 'plugin', pluginId: msg.pluginId }
-  const nextCells = await applyContentEntryCellsFilter(
-    { ...row.cells, [fieldId]: replacementTree },
-    { tableSlug: table.slug, entryId, actor },
-  )
-  const updated = await saveDataRowDraft(
-    db,
-    entryId,
-    { cells: nextCells, slug: row.slug },
-    null,
-    msg.pluginId,
-  )
-  if (!updated) throw new Error(`Entry "${entryId}" could not be updated after tree replace`)
-  await emitEntryUpdated(table.slug, entryId, [fieldId], actor)
-  replyApiOk(msg.pluginId, msg.correlationId, undefined)
 }
 
 // ---------------------------------------------------------------------------
@@ -568,10 +518,17 @@ export async function handleContentSearch(
   db: DbClient,
 ): Promise<void> {
   const [query, limit] = msg.args
-  const allowedSlugs = new Set((entry.manifest.contentAccess ?? []).map((e) => e.table))
-  const all = await searchDataRows(db, query, limit)
+  // Search results carry only `tableSlug`, so resolve the READABLE set
+  // (declared slugs + own-created tables, with `read`) against the table
+  // list — tiny, and the only way to honor the `@own-created` marker here.
+  const accessibleSlugs = new Set(
+    (await listDataTables(db, MAIN_SCOPE))
+      .filter((t) => pluginHasContentTableAccess(entry, t, ['read']))
+      .map((t) => t.slug),
+  )
+  const all = await searchDataRows(db, MAIN_SCOPE, query, limit)
   const filtered = all
-    .filter((r) => allowedSlugs.has(r.tableSlug))
+    .filter((r) => accessibleSlugs.has(r.tableSlug))
     .map((r) => ({
       id: r.id,
       tableSlug: r.tableSlug,
@@ -589,17 +546,18 @@ export async function handleContentSnapshot(
   db: DbClient,
 ): Promise<void> {
   const [entryId] = msg.args
-  const row = await getDataRow(db, entryId)
+  const row = await getDataRow(db, MAIN_SCOPE, entryId)
   if (!row) {
     replyApiOk(msg.pluginId, msg.correlationId, null)
     return
   }
-  const table = await getDataTable(db, row.tableId)
-  if (!table) {
+  const table = await getDataTable(db, MAIN_SCOPE, row.tableId)
+  // An entry of a table the plugin may not read is answered like an entry
+  // that does not exist: the id does not reveal which table holds it.
+  if (!table || !pluginHasContentTableAccess(entry, table, ['read'])) {
     replyApiOk(msg.pluginId, msg.correlationId, null)
     return
   }
-  assertContentTableAccess(entry, table.slug, 'read')
 
   const { rows } = await db<{
     version_number: number
@@ -614,6 +572,7 @@ export async function handleContentSnapshot(
     from data_rows
     join data_row_versions on data_row_versions.id = data_rows.active_version_id
     where data_rows.id = ${entryId}
+      and data_rows.branch_id = 'main'
       and data_rows.deleted_at is null
     limit 1
   `
@@ -639,7 +598,7 @@ export async function handleContentRepublishAll(
   _entry: HostPluginRecord,
   _db: DbClient,
 ): Promise<void> {
-  // `republishAll` operates on the host's full published-pages set —
+  // `republishAll` operates on the host's directly routable published pages —
   // the per-table access check would over-constrain a callee that only
   // wants to flush the publish pipeline. The kernel-of-correctness
   // remains the `cms.content.publish` permission grant.

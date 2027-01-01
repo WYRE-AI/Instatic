@@ -23,9 +23,10 @@
 import { describe, it, expect, beforeEach } from 'bun:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import { ZoomControls } from '@site/toolbar/ZoomControls'
 import { useEditorStore } from '@site/store/store'
+import { CANVAS_RESET_ZOOM_EVENT } from '@site/canvas/canvasEvents'
 
 // ─── Guideline #224 constants ─────────────────────────────────────────────────
 
@@ -104,6 +105,27 @@ describe('ZoomControls — live mode', () => {
   })
 })
 
+describe('ZoomControls — reset dispatch', () => {
+  it('routes the percentage reset through the canvas event', () => {
+    useEditorStore.setState({ canvasView: 'design', zoom: 2 })
+    let resetCount = 0
+    const onReset = () => {
+      resetCount += 1
+    }
+    document.addEventListener(CANVAS_RESET_ZOOM_EVENT, onReset)
+
+    try {
+      const { container } = render(React.createElement(ZoomControls))
+      fireEvent.click(container.querySelectorAll('button')[1])
+
+      expect(resetCount).toBe(1)
+    } finally {
+      document.removeEventListener(CANVAS_RESET_ZOOM_EVENT, onReset)
+      cleanup()
+    }
+  })
+})
+
 // ---------------------------------------------------------------------------
 // 2 — UndoRedoButtons — WCAG aria-disabled pattern (Guideline #224)
 // ---------------------------------------------------------------------------
@@ -155,7 +177,7 @@ describe('UndoRedoButtons — WCAG aria-disabled pattern (Guideline #224)', () =
   it('keyboard shortcut handler guards against text input targets', () => {
     const { readFileSync } = require('fs')
     const src = readFileSync(
-      new URL('../../admin/pages/site/canvas/UndoRedoButtons.tsx', import.meta.url),
+      new URL('../../admin/pages/site/canvas/useCanvasHistoryShortcuts.ts', import.meta.url),
       'utf-8',
     )
     // Shortcuts must not fire inside inputs (would break text editing)
@@ -167,7 +189,7 @@ describe('UndoRedoButtons — WCAG aria-disabled pattern (Guideline #224)', () =
   it('keyboard handler registers on document (global scope, not canvas-local)', () => {
     const { readFileSync } = require('fs')
     const src = readFileSync(
-      new URL('../../admin/pages/site/canvas/UndoRedoButtons.tsx', import.meta.url),
+      new URL('../../admin/pages/site/canvas/useCanvasHistoryShortcuts.ts', import.meta.url),
       'utf-8',
     )
     expect(src).toContain('document.addEventListener')
@@ -175,19 +197,23 @@ describe('UndoRedoButtons — WCAG aria-disabled pattern (Guideline #224)', () =
   })
 
   it('handler supports both Cmd+Z (undo) and Cmd+Shift+Z / Cmd+Y (redo)', () => {
-    // Post-spotlight refactor: the keydown handler delegates undo/redo matching
-    // to the keybindings registry via `kb.match(e)`. The Ctrl+Y Windows alias
-    // stays inline because the canonical Redo binding is ⌘⇧Z — Ctrl+Y is just
-    // a convenience escape hatch.
     const { readFileSync } = require('fs')
     const src = readFileSync(
-      new URL('../../admin/pages/site/canvas/UndoRedoButtons.tsx', import.meta.url),
+      new URL('../../admin/pages/site/canvas/useCanvasHistoryShortcuts.ts', import.meta.url),
       'utf-8',
     )
     expect(src).toContain('kbUndo?.match(e)')
     expect(src).toContain('kbRedo?.match(e)')
-    // Also support Ctrl+Y (Windows redo) — handled inline as an alias.
-    expect(src).toContain("e.key === 'y'")
+    const registry = readFileSync(new URL('../../admin/spotlight/keybindings.ts', import.meta.url), 'utf-8')
+    expect(registry).toContain("e.key === 'y'")
+  })
+
+  it('mounts history shortcuts on the editable canvas independently of the toolbar', () => {
+    const { readFileSync } = require('fs')
+    const root = readFileSync(new URL('../../admin/pages/site/canvas/CanvasRoot.tsx', import.meta.url), 'utf-8')
+    const buttons = readFileSync(new URL('../../admin/pages/site/canvas/UndoRedoButtons.tsx', import.meta.url), 'utf-8')
+    expect(root).toContain('useCanvasHistoryShortcuts(editable)')
+    expect(buttons).not.toContain('addEventListener')
   })
 })
 
@@ -728,38 +754,32 @@ describe('ModulePicker — ArrowDown keyboard bridge (WCAG SC 2.1.1)', () => {
 // ---------------------------------------------------------------------------
 
 describe('SettingsModal — WCAG 2.4.3 focus-return on close (Guideline #225)', () => {
-  it('declares a triggerRef to capture the element that opened the modal', () => {
+  it('captures the opening element and restores focus in the effect cleanup', () => {
     const { readFileSync } = require('fs')
     const src = readFileSync(
       new URL('../../admin/modals/Settings/SettingsModal.tsx', import.meta.url).pathname,
       'utf-8',
     ) as string
-    // The ref must be a nullable HTMLElement ref (so .focus() is available)
-    expect(src).toContain('triggerRef')
-    expect(src).toMatch(/useRef<HTMLElement\s*\|\s*null>/)
-  })
-
-  it('captures document.activeElement into triggerRef when modal opens', () => {
-    const { readFileSync } = require('fs')
-    const src = readFileSync(
-      new URL('../../admin/modals/Settings/SettingsModal.tsx', import.meta.url).pathname,
-      'utf-8',
-    ) as string
-    // Must guard with instanceof before assigning (avoids assigning non-focusable elements)
+    // Must guard with instanceof before capturing (never stash a non-focusable node)
     expect(src).toMatch(/document\.activeElement\s+instanceof\s+HTMLElement/)
-    expect(src).toContain('triggerRef.current = document.activeElement')
+    // The restore must live in the effect CLEANUP, not an `open === false`
+    // branch: all three layouts unmount the modal on close, so `open` never
+    // transitions to false while mounted and such a branch is dead code.
+    expect(src).toMatch(/return\s*\(\)\s*=>\s*\{[^}]*trigger\?\.focus\(\)/)
   })
 
-  it('restores focus to trigger when modal closes (Guideline #225)', () => {
+  it('binds Escape on document, not as a React onKeyDown on the dialog', () => {
     const { readFileSync } = require('fs')
     const src = readFileSync(
       new URL('../../admin/modals/Settings/SettingsModal.tsx', import.meta.url).pathname,
       'utf-8',
     ) as string
-    // The else branch (open → false) must focus the captured trigger
-    expect(src).toContain('triggerRef.current?.focus()')
-    // And must clear the ref to avoid a stale reference
-    expect(src).toContain('triggerRef.current = null')
+    // A React onKeyDown only fires while focus is inside the dialog subtree;
+    // clicking non-focusable panel chrome blurs to <body> and killed Escape.
+    expect(src).toContain("document.addEventListener('keydown'")
+    expect(src).toContain("document.removeEventListener('keydown'")
+    // The remaining React onKeyDown is the Tab trap only.
+    expect(src).not.toMatch(/onKeyDown[\s\S]{0,400}?e\.key === 'Escape'/)
   })
 
   it('does not regress to a 36px touch target anywhere', () => {

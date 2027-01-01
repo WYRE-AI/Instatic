@@ -30,7 +30,8 @@
  * context to one of the per-route handlers in the topic files (`install.ts`,
  * `state.ts`, `settings.ts`, `pack.ts`, `records.ts`, `events.ts`). The
  * opaque `runtime` pass-through is matched first, before the admin gate. The
- * lifecycle hook orchestration lives in `lifecycle.ts`; cross-cutting helpers
+ * lifecycle hook orchestration lives in `lifecycle.ts`; the transaction that
+ * writes a plugin row in `storeManifest.ts`; cross-cutting helpers
  * (`pluginsPayload`, audit envelope, permission grants, on-disk assets)
  * live in `shared.ts`.
  */
@@ -40,7 +41,7 @@ import type { AuthUser } from '../../../repositories/users'
 import { requireCapability, requireStepUp } from '../../../auth/authz'
 import {
   handleServerPluginRuntimeRequest,
-  setPluginWorkerDbClient,
+  setPluginHostContext,
 } from '../../../plugins/runtime'
 import { jsonResponse } from '../../../http'
 import { type CmsHandlerOptions } from '../shared'
@@ -113,7 +114,7 @@ interface PluginRoutePolicy {
   stepUp: boolean
 }
 
-function resolvePluginRoutePolicy(method: string, pathname: string): PluginRoutePolicy {
+export function resolvePluginRoutePolicy(method: string, pathname: string): PluginRoutePolicy {
   // Fresh install / upgrade — uploads + executes arbitrary plugin code. RCE.
   if (method === 'POST' && pathname === '/admin/api/cms/plugins') {
     return { capability: 'plugins.install', stepUp: true }
@@ -169,10 +170,12 @@ function resolvePluginRoutePolicy(method: string, pathname: string): PluginRoute
     return { capability: 'plugins.configure', stepUp: false }
   }
 
-  // Per-plugin records — bounded by the plugin's own resource schemas.
-  // Read = `plugins.read`; write = `plugins.configure` (settings-class).
+  // Per-plugin records hold plugin-owned data returned as raw `data_json` with
+  // no field masking, which can include tokens, customer data, or other secrets.
+  // Reading them therefore requires `plugins.configure` (manage plugin-owned
+  // records), the same capability as writing them — NOT the browse-only
+  // `plugins.read`, which is for the plugin list and masked settings (GHSA-q5j5).
   if (PLUGIN_RECORD_ITEM_PATTERN.test(pathname) || PLUGIN_RECORDS_PATTERN.test(pathname)) {
-    if (method === 'GET') return { capability: 'plugins.read', stepUp: false }
     return { capability: 'plugins.configure', stepUp: false }
   }
 
@@ -196,7 +199,7 @@ function resolvePluginRoutePolicy(method: string, pathname: string): PluginRoute
 
 const PLUGIN_ADMIN_PATH = '/admin/api/cms/plugins'
 
-const PLUGIN_ROUTES: readonly Route<[CmsHandlerOptions, AuthUser]>[] = [
+export const PLUGIN_ROUTES: readonly Route<[CmsHandlerOptions, AuthUser]>[] = [
   { method: 'GET', pattern: PLUGIN_ADMIN_PATH, handler: (req, db, _p, _o, user) => handlePluginsCollection(req, db, user) },
   { method: 'POST', pattern: PLUGIN_ADMIN_PATH, handler: (req, db, _p, _o, user) => handlePluginsCollection(req, db, user) },
   { method: 'POST', pattern: `${PLUGIN_ADMIN_PATH}/inspect-package`, handler: (req) => handleInspectPackage(req) },
@@ -235,7 +238,7 @@ export async function handlePluginsRoutes(
   // (the canonical setter) only runs at boot and after disable/enable cycles —
   // without this call, a fresh install or upgrade would see api dispatches
   // fail with "no DbClient configured" until the next boot.
-  setPluginWorkerDbClient(db)
+  setPluginHostContext({ db, uploadsDir: options.uploadsDir })
 
   // Plugin runtime is a pass-through to the plugin's own server module — its
   // capability gating lives inside `handleServerPluginRuntimeRequest` because

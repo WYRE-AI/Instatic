@@ -1,28 +1,33 @@
 /**
  * Workspace bridge stream — `GET /admin/api/ai/editor-bridge?scope=…`.
  *
- * The Site editor and Content workspace each open their own NDJSON stream so
- * MCP browser tools are relayed to the workspace that owns the tool (see
- * `../editorBridge.ts`). Authenticated by the admin session; each bridge is
- * registered under the session user + scope, so it can only serve that user's
- * own MCP connectors. Results flow back through the existing
+ * The Site editor and Content workspace each open their own newline-delimited
+ * JSON stream so MCP browser tools are relayed to the workspace that owns the
+ * tool (see `../editorBridge.ts`). The response uses the event-stream media type
+ * so reverse proxies flush each record instead of buffering this long-lived
+ * connection. Authenticated by the admin session; each bridge is registered
+ * under the session user + scope, so it can only serve that user's own MCP
+ * connectors. Results flow back through the existing
  * `POST /admin/api/ai/tool-result` endpoint.
  */
 import { Type, safeParseValue } from '@core/utils/typeboxHelpers'
 import type { CoreCapability } from '@core/capabilities'
-import { jsonResponse } from '../../../http'
+import { badRequest, jsonResponse, readValidatedBody } from '../../../http'
 import {
   requireAuthenticatedUser,
   userHasAnyCapability,
   userHasCapability,
 } from '../../../auth/authz'
 import type { DbClient } from '../../../db/client'
+import { resolveBranchScope } from '../../../branches/scope'
 import {
   createEditorBridgeStream,
+  renewEditorBridge,
   type EditorBridgeScope,
 } from '../editorBridge'
 
 const PATH = '/admin/api/ai/editor-bridge'
+const RenewalSchema = Type.Object({ bridgeId: Type.String({ minLength: 1 }) })
 const EditorBridgeScopeSchema = Type.Union([
   Type.Literal('site'),
   Type.Literal('content'),
@@ -49,16 +54,17 @@ export function tryHandleAiEditorBridge(
 }
 
 async function handle(req: Request, db: DbClient): Promise<Response> {
-  if (req.method !== 'GET') {
+  if (req.method !== 'GET' && req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, { status: 405 })
   }
 
   const userOrResponse = await requireAuthenticatedUser(req, db)
   if (userOrResponse instanceof Response) return userOrResponse
 
+  const query = new URL(req.url).searchParams
   const scopeResult = safeParseValue(
     EditorBridgeScopeSchema,
-    new URL(req.url).searchParams.get('scope'),
+    query.get('scope'),
   )
   if (!scopeResult.ok) {
     return jsonResponse(
@@ -77,12 +83,30 @@ async function handle(req: Request, db: DbClient): Promise<Response> {
     return jsonResponse({ error: 'Forbidden' }, { status: 403 })
   }
 
-  const stream = createEditorBridgeStream(userOrResponse.id, scope, req.signal)
+  if (req.method === 'POST') {
+    const body = await readValidatedBody(req, RenewalSchema)
+    if (!body) return badRequest('Invalid bridge renewal.')
+    if (!renewEditorBridge(userOrResponse.id, scope, body.bridgeId)) {
+      return jsonResponse({ error: 'Workspace bridge closed.' }, { status: 404 })
+    }
+    return jsonResponse({ ok: true })
+  }
+
+  // The workspace's branch (the tab's header): browser tools act in it, so
+  // the ownership pre-check on a content tool must read the row there.
+  const branch = await resolveBranchScope(req, db)
+  if (branch instanceof Response) return branch
+
+  const stream = createEditorBridgeStream(userOrResponse.id, scope, req.signal, { branchId: branch.branchId })
+  if (!stream) return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
   return new Response(stream, {
     status: 200,
     headers: {
-      'Content-Type': 'application/x-ndjson',
-      'Cache-Control': 'no-cache',
+      // Kamal Proxy flushes event streams incrementally, while generic NDJSON
+      // responses may be buffered until this long-lived bridge closes. The
+      // browser deliberately parses the payload as newline-delimited JSON.
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
       'X-Accel-Buffering': 'no',
     },
   })

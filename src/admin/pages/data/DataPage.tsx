@@ -4,6 +4,7 @@
  * Composes the DataSidebar, DataCanvas, and DataInspector through
  * AdminWorkspaceCanvasLayout. Capability resolution mirrors ContentPage.
  */
+import { readDisplayTitle } from '@core/data/cells'
 import { useEffect, useRef, useState } from 'react'
 import { AdminWorkspaceCanvasLayout } from '@admin/layouts/AdminWorkspaceCanvasLayout'
 import { useAuthenticatedAdminUser } from '@admin/sessionContext'
@@ -14,7 +15,6 @@ import { CMS_SITE_BUNDLE_IMPORTED_EVENT } from '@admin/state/adminEvents'
 import { useAdminUi } from '@admin/state/adminUi'
 import { useWorkspaceLayout } from '@admin/state/workspaceLayout'
 import {
-  canAccessDataRows,
   canCreateContent,
   canEditAnyContent,
   canExportData,
@@ -22,11 +22,15 @@ import {
   canManageDataTables,
   canManageTable,
   canPublishContentEntry,
+  canPublishRowsOf,
+  canRestructureRowsOf,
+  canReadDataTables,
 } from '@admin/access'
 import type { DataRow, DataRowCells, DataRowStatus } from '@core/data/schemas'
 import { pushToast } from '@ui/components/Toast'
 import { getErrorMessage } from '@core/utils/errorMessage'
 import { PublishActionGroup, type PublishActionMenuItem } from '@site/toolbar/PublishActionGroup'
+import { useBranchPublishGate } from '@admin/state/branchStore'
 import { CheckIcon } from 'pixel-art-icons/icons/check'
 import { CircleAlertSolidIcon } from 'pixel-art-icons/icons/circle-alert-solid'
 import { LoaderIcon } from 'pixel-art-icons/icons/loader'
@@ -64,12 +68,19 @@ export function DataPage() {
   const canEditRows = canEditAnyContent(permissionUser)
   const canCreateRows = canCreateContent(permissionUser)
   const canManageCustomTables = canManageDataTables(permissionUser)
-  const canDeleteRows = canEditRows
   const canExport = canExportData(permissionUser)
   const canImport = canImportData(permissionUser)
-  const canLoadRows = canAccessDataRows(permissionUser)
+  // Reading a table's rows comes with the right to open the table.
+  const canLoadRows = canReadDataTables(permissionUser)
 
   const workspace = useDataWorkspace({ shouldLoadRows: canLoadRows })
+  const openTable = workspace.selectedTable
+  const canRestructureRows = openTable !== null && canRestructureRowsOf(permissionUser, openTable)
+  const canDeleteRows = canEditRows && canRestructureRows
+  const canChangeRowStatus = canEditRows && openTable !== null && canPublishRowsOf(permissionUser, openTable)
+  function mayPublish(row: DataRow): boolean {
+    return openTable !== null && canPublishRowsOf(permissionUser, openTable) && canPublishContentEntry(permissionUser, row)
+  }
   const setRightPanel = useWorkspaceLayout((s) => s.setRightPanel)
   const openSiteImport = useAdminUi((s) => s.openSiteImport)
   const openSiteExport = useAdminUi((s) => s.openSiteExport)
@@ -131,7 +142,11 @@ export function DataPage() {
   }
 
   async function handleSaveRow(rowId: string, cells: DataRowCells) {
-    return workspace.saveRow(rowId, cells)
+    if (canRestructureRows || openTable === null) return workspace.saveRow(rowId, cells)
+    // Only the custom fields are this user's to change. The built-in ones on
+    // screen may be older than what someone building the site just saved.
+    const custom = new Set(openTable.fields.filter((field) => field.builtIn !== true).map((field) => field.id))
+    return workspace.saveRow(rowId, Object.fromEntries(Object.entries(cells).filter(([key]) => custom.has(key))))
   }
 
   function handleDraftStateChange(state: DataRowDraftState | null) {
@@ -150,9 +165,9 @@ export function DataPage() {
     if (publishState === 'publishing' || activeDraftRef.current?.isSaving) return
     setPublishState('publishing')
     try {
-      const flushedRow = await handleSaveActiveDraft()
-      const currentDraft = activeDraftRef.current
-      if (currentDraft && !currentDraft.isSaving && !flushedRow) {
+      const draft = activeDraftRef.current
+      const flushedRow = draft?.isDirty ? await draft.flush() : null
+      if (draft?.isDirty && !flushedRow) {
         throw new Error('The active row draft could not be saved')
       }
 
@@ -160,11 +175,11 @@ export function DataPage() {
         ? workspace.rows.map((row) => row.id === flushedRow.id ? flushedRow : row)
         : workspace.rows
       const publishableRows = rows.filter((row) =>
-        hasDraftChanges(row) && canPublishContentEntry(permissionUser, row),
+        hasDraftChanges(row) && mayPublish(row),
       )
 
       for (const row of publishableRows) {
-        await workspace.publishRow(row.id)
+        await runStepUp(() => workspace.publishRow(row.id))
       }
 
       setPublishState('published')
@@ -175,6 +190,10 @@ export function DataPage() {
         location: 'data-workspace',
       })
     } catch (err) {
+      if (err instanceof Error && err.message === StepUpCancelledMessage) {
+        setPublishState('idle')
+        return
+      }
       console.error('[DataPage] Publish data failed:', err)
       setPublishState('error')
       pushToast({
@@ -189,12 +208,7 @@ export function DataPage() {
   function handleDeleteRow(rowId: string): void {
     const table = workspace.selectedTable
     const row = workspace.rows.find((r) => r.id === rowId)
-    const primaryValue = row && table
-      ? (typeof row.cells[table.primaryFieldId] === 'string'
-          ? (row.cells[table.primaryFieldId] as string)
-          : null)
-      : null
-    const label = primaryValue || 'row'
+    const label = row && table ? readDisplayTitle(row.cells, table) : 'row'
 
     confirmDelete({
       title: `Delete "${label}"?`,
@@ -257,7 +271,7 @@ export function DataPage() {
    * 'scheduled' value through without first picking a time.
    */
   async function handleSetRowStatus(rowId: string, status: DataRowStatus): Promise<DataRow> {
-    if (status === 'published') return workspace.publishRow(rowId)
+    if (status === 'published') return runStepUp(() => workspace.publishRow(rowId))
     if (status === 'scheduled') {
       throw new Error('Scheduling requires a target datetime — use the schedule dialog instead')
     }
@@ -268,7 +282,7 @@ export function DataPage() {
   const rowsWithDraftChanges = workspace.rows.filter(hasDraftChanges)
   const activeDraftDirty = activeDraft?.isDirty ?? false
   const hasPublishableChanges = activeDraftDirty || rowsWithDraftChanges.some((row) =>
-    canPublishContentEntry(permissionUser, row),
+    mayPublish(row),
   )
   const isSavingDraft = activeDraft?.isSaving ?? false
   const publishBusy = publishState === 'publishing'
@@ -280,6 +294,9 @@ export function DataPage() {
     onSelect: () => { void handleSaveActiveDraft() },
     testId: 'toolbar-data-save-draft-action',
   }]
+  // Publishing only exists on main — on a branch the group stays visible but
+  // disabled, with the reason inline.
+  const branchGate = useBranchPublishGate()
   const publishStatus = activeDraft?.saveError
     ? { label: 'Draft save failed', tone: 'danger' as const }
     : isSavingDraft
@@ -323,8 +340,10 @@ export function DataPage() {
       onPublishRow={async (rowId) => workspace.publishRow(rowId)}
       onSetRowStatus={async (rowId, status) => workspace.setRowStatus(rowId, status)}
       canEdit={canEditRows}
+      canRestructure={canRestructureRows}
       canManageSchema={canManageSchema}
       canDelete={canDeleteTable}
+      activeDraft={activeDraft}
       onDraftStateChange={handleDraftStateChange}
     />
   ) : undefined
@@ -341,12 +360,20 @@ export function DataPage() {
           <PublishActionGroup
             statusLabel={publishStatus.label}
             statusTone={publishStatus.tone}
-            publishLabel={publishBusy ? 'Publishing' : !hasPublishableChanges ? 'Published' : 'Publish data'}
-            publishAriaLabel={!hasPublishableChanges ? 'Data published' : 'Publish data'}
-            publishTitle={!hasPublishableChanges ? 'Data published' : `Publish changes to ${selectedTable.pluralLabel}`}
-            publishState={publishBusy ? 'busy' : publishState === 'error' ? 'error' : !hasPublishableChanges ? 'success' : 'idle'}
+            statusAriaLabel={branchGate.reason ?? undefined}
+            publishLabel={publishBusy ? 'Publishing' : !hasPublishableChanges && !branchGate.onBranch ? 'Published' : 'Publish data'}
+            publishAriaLabel={
+              branchGate.reason
+                ? `Cannot publish: ${branchGate.reason}`
+                : !hasPublishableChanges ? 'Data published' : 'Publish data'
+            }
+            publishTitle={
+              branchGate.reason
+                ?? (!hasPublishableChanges ? 'Data published' : `Publish changes to ${selectedTable.pluralLabel}`)
+            }
+            publishState={publishBusy ? 'busy' : publishState === 'error' ? 'error' : !hasPublishableChanges && !branchGate.onBranch ? 'success' : 'idle'}
             publishBusy={publishBusy}
-            publishDisabled={!hasPublishableChanges || activeDraftDirty || isSavingDraft || publishBusy}
+            publishDisabled={branchGate.onBranch || !hasPublishableChanges || activeDraftDirty || isSavingDraft || publishBusy}
             publishIcon={PublishDataIcon}
             onPublish={handlePublishData}
             menuItems={publishMenuItems}
@@ -397,9 +424,10 @@ export function DataPage() {
               selectedRowIds: rowIds,
               initialScope: 'selected',
             })}
-            canCreate={canCreateRows}
+            canCreate={canCreateRows && canRestructureRows}
             canEdit={canEditRows}
             canDelete={canDeleteRows}
+            canSetStatus={canChangeRowStatus}
             canExport={canExport}
           />
         )}

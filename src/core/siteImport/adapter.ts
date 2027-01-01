@@ -18,13 +18,15 @@
 import type {
   NewStyleRule,
   ImportFontFamily,
-  ImportGoogleFont,
+  GoogleFontRequest,
   ImportColorToken,
   ImportFontToken,
   ImportScript,
   ImportStylesheet,
+  UploadedImportAsset,
 } from './types'
-import type { ConditionDef } from '@core/page-tree'
+import type { ImportWarning } from './warnings'
+import type { ConditionDef, PageSeo } from '@core/page-tree'
 import type { ImportFragment } from '@core/htmlImport'
 import type { FontEntry } from '@core/fonts'
 
@@ -40,10 +42,24 @@ export interface SiteImportAdapter {
   /**
    * Upload a single asset to the media library.
    *
-   * @returns The public media URL the page tree should reference (e.g.
-   *          `"/uploads/abc123.png"` or `"https://cdn.example.com/..."`).
+   * `altText` is the authored `<img alt>` for the file (when any page gave it
+   * one) — the record is created with it, since the library owns alt text.
+   * `signal` is the run's cancellation signal — implementations forward it to
+   * the underlying request so cancelling the wizard aborts the in-flight
+   * upload instead of only skipping the queued ones.
+   *
+   * Resolves once the bytes are in the library with their final public URL
+   * (e.g. `"/uploads/abc123.png"` or `"https://cdn.example.com/..."`).
+   * Anything best-effort around the upload — folder placement — must not
+   * reject; it is reported through `warnings` so the URL rewrite still runs.
    */
-  uploadAsset(file: { path: string; bytes: Uint8Array; mimeType: string }): Promise<string>
+  uploadAsset(file: {
+    path: string
+    bytes: Uint8Array
+    mimeType: string
+    altText?: string
+    signal?: AbortSignal
+  }): Promise<UploadedImportAsset>
 
   /**
    * Install a Google font request extracted from a trusted CSS2 @import.
@@ -53,7 +69,7 @@ export interface SiteImportAdapter {
    * mutate the site; the entry is merged by `tx.addInstalledFonts` inside the
    * single import transaction.
    */
-  installGoogleFont(font: ImportGoogleFont): Promise<FontEntry>
+  installGoogleFont(font: GoogleFontRequest): Promise<FontEntry>
 
   /**
    * Execute all page and style-rule mutations in a single atomic step.
@@ -81,6 +97,9 @@ export interface SiteImportAdapter {
  * inside a single `mutateActiveTreeAndSite` Mutative recipe.
  */
 export interface SiteImportTransaction {
+  /** Store the public guide, retaining any conflicting local edits. */
+  importLlmsDocument(content: string): ImportWarning | undefined
+
   /**
    * Add a new page with the given title, slug, and body content.
    *
@@ -102,14 +121,16 @@ export interface SiteImportTransaction {
     title: string
     slug: string
     nodeFragment: ImportFragment
+    /** The page's head settings read from its `<head>`; null for none. */
+    seo: PageSeo | null
   }): string
 
   /**
    * Overwrite the content of an existing page (conflict: overwrite resolution).
    *
-   * The existing page's id, slug, and title are retained; only the node tree
-   * is replaced with the imported fragment. Class name→id linking applies
-   * identically to `addPage`.
+   * The existing page's id is retained; its title, slug, node tree and head
+   * settings are replaced by the imported page's. Class name→id linking
+   * applies identically to `addPage`.
    */
   overwritePage(
     pageId: string,
@@ -117,15 +138,20 @@ export interface SiteImportTransaction {
       title: string
       slug: string
       nodeFragment: ImportFragment
+      seo: PageSeo | null
     },
   ): void
 
   /**
-   * Add a new style rule to the site's global registry.
+   * Put a style rule into the site's global registry: add it — or, when the
+   * registry already holds the rule this import is delivering again (same
+   * `origin` and selector), replace that rule in place, keeping its id and
+   * cascade order. That is what makes importing the same site twice a no-op
+   * for its ambient rules.
    *
-   * @returns The new rule's generated id.
+   * @returns The rule's id (fresh, or the replaced rule's).
    */
-  addStyleRule(rule: NewStyleRule): string
+  putStyleRule(rule: NewStyleRule): string
 
   /**
    * Overwrite an existing style rule (conflict: overwrite resolution).
@@ -212,11 +238,41 @@ export interface SiteImportTransaction {
   addScripts(scripts: ImportScript[]): { id: string; path: string }[]
 
   /**
-   * Add stylesheets kept as files (`mode: 'file'`): one `SiteFile`
-   * (`type: 'style'`) per sheet plus a page-scoped `site.runtime.styles`
-   * entry so each applies exactly where the source HTML linked it.
+   * Add stylesheets that import as files: one `SiteFile` (`type: 'style'`)
+   * per sheet plus a `site.runtime.styles` entry. A kept linked sheet
+   * (`mode: 'file'`) is scoped to the pages that linked it; a sheet no page
+   * linked carries no `pageIds` and applies to every page.
    *
    * @returns The committed `{ id, path }` for each added stylesheet.
    */
   addStylesheets(stylesheets: ImportStylesheet[]): { id: string; path: string }[]
+
+  /**
+   * Keep existing script / stylesheet files an import delivers again (a
+   * `FileConflict` resolved to `skip` or `overwrite`). Each file keeps its id,
+   * path and load order. `replacement`, when given (overwrite), brings the
+   * imported content, a script's format, a fresh `importRecord`, and a
+   * script's npm packages: a pinned version the script now asks for replaces
+   * the listed one, unless that would loosen a pin, another script outside
+   * the replacement still imports the package, or two replacements disagree;
+   * then the listed version stays and a `dependency-version-kept` warning
+   * says so. The pages in `pageIds` join a page-scoped file's runtime scope;
+   * an empty `pageIds` (a site-wide sheet) widens it to every page.
+   *
+   * @returns `{ id, path }` for each reused file still in the site, and the
+   *          warnings raised.
+   */
+  reuseSiteFiles(
+    items: { existingFileId: string; pageIds: string[]; replacement?: ImportScript | ImportStylesheet }[],
+  ): { files: { id: string; path: string }[]; warnings: ImportWarning[] }
+
+  /**
+   * Merge this import's files of one kind into the site's load order
+   * (`mergeImportOrder`) and renumber priorities as little as that order
+   * allows (`prioritiesForOrder`). `importOrder` lists the import's files
+   * (added, replaced, reused) by id in the import's own order; `addedIds`
+   * are the ones this import just added, which have no place in the site's
+   * order yet.
+   */
+  orderImportedFiles(kind: 'script' | 'style', importOrder: string[], addedIds: string[]): void
 }

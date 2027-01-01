@@ -1,3 +1,4 @@
+import type { Static } from '@sinclair/typebox'
 import { safeParseJson } from '@core/utils/jsonValidate'
 import { readEnvelope, assertOk } from '@core/http'
 import {
@@ -5,6 +6,8 @@ import {
   CmsMediaFolderEnvelopeSchema,
   CmsMediaFolderListResponseSchema,
   CmsMediaListResponseSchema,
+  CmsMediaLookupResponseSchema,
+  MEDIA_LOOKUP_MAX_HASHES,
   type CmsMediaAssetWire,
   type CmsMediaFolder,
 } from './responseSchemas'
@@ -132,21 +135,62 @@ export async function listCmsMediaAssets(
   return parsed.value.assets.map(normalizeCmsMediaAsset)
 }
 
+interface UploadCmsMediaAssetOptions extends ClientBase {
+  /** Aborts the in-flight upload (e.g. the Super Import run was cancelled). */
+  signal?: AbortSignal
+  /**
+   * Alt text the new record starts with — the authored `<img alt>` on a site
+   * import. Omitted: the record keeps the server default (empty).
+   */
+  altText?: string
+}
+
 export async function uploadCmsMediaAsset(
   file: File,
-  options: ClientBase = {},
+  options: UploadCmsMediaAssetOptions = {},
 ): Promise<CmsMediaAsset> {
   const { fetchImpl, basePath } = resolveClient(options)
   const body = new FormData()
   body.set('file', file)
+  if (options.altText !== undefined) body.set('altText', options.altText)
 
   const res = await fetchImpl(`${basePath}/media`, {
     method: 'POST',
     credentials: 'include',
     body,
+    signal: options.signal,
   })
   const payload = await readEnvelope(res, CmsMediaAssetEnvelopeSchema, `CMS media upload failed with ${res.status}`)
   return normalizeCmsMediaAsset(payload.asset)
+}
+
+/** A library asset whose stored content hash matched a lookup. */
+export type CmsMediaContentHashMatch = Static<typeof CmsMediaLookupResponseSchema>['matches'][number]
+
+/**
+ * Which of these content hashes (SHA-256 hex of a file's bytes) the media
+ * library already holds. Site Import uses it to reuse files instead of
+ * uploading copies on a re-import.
+ */
+export async function findCmsMediaByContentHash(
+  contentHashes: string[],
+  options: ClientBase & { signal?: AbortSignal } = {},
+): Promise<CmsMediaContentHashMatch[]> {
+  const { fetchImpl, basePath } = resolveClient(options)
+  const matches: CmsMediaContentHashMatch[] = []
+  // Files added in Review can push an import past the per-request cap.
+  for (let start = 0; start < contentHashes.length; start += MEDIA_LOOKUP_MAX_HASHES) {
+    const res = await fetchImpl(`${basePath}/media/lookup`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contentHashes: contentHashes.slice(start, start + MEDIA_LOOKUP_MAX_HASHES) }),
+      signal: options.signal,
+    })
+    const payload = await readEnvelope(res, CmsMediaLookupResponseSchema, `CMS media lookup failed with ${res.status}`)
+    matches.push(...payload.matches)
+  }
+  return matches
 }
 
 export interface UpdateCmsMediaAssetInput {

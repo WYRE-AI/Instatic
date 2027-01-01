@@ -9,7 +9,8 @@
  *
  *   - template-context defaulting (page / site / route frames)
  *   - `<body>`-tag class injection from the root node's classIds
- *   - `<head>` meta tags (title, description, favicon, lang)
+ *   - `<head>` metadata via `buildDocumentHead` (`./headTags`): title, lang,
+ *     description, favicon and the page's SEO / social / structured-data tags
  *   - runtime asset `<script>` tags + the importmap
  *   - Content-Security-Policy `<meta>` tag
  *   - inline `<style>` block OR `<link>` tags for the site CSS bundle
@@ -32,16 +33,17 @@ import {
 import { bagToInlineStyle } from './classCss'
 import { collectClassCSS, sanitizeModuleCSS } from './cssCollector'
 import { collectUserStylesheetCss } from './userStylesheets'
-import { PUBLISHER_RESET_CSS } from './reset'
+import { PUBLISHER_LAYERED_RESET_CSS } from './baselineLayers'
 import { buildSiteFrameworkCss } from './frameworkCss'
 import type { SiteCssBundle } from './siteCssBundle'
-import { escapeHtml, isSafeUrl } from './utils'
+import { escapeHtml } from './utils'
+import { buildDocumentHead, type DocumentMetaOverride } from './headTags'
 import { addCspSources, createBaseCspPlan, cspMetaTag } from './cspPlan'
 import type { PublishedPageRuntimeAssets } from '@core/site-runtime/schemas'
 import { hasPublishedRuntimeScripts, scriptTagsForRuntimeAssets } from '@core/site-runtime'
 import { renderNode } from './renderNode'
 import { findDynamicNodeIds } from './dynamicDetection'
-import { collectHoleSubtreeModuleIds } from './holeSubtreeModules'
+import { collectHoleSubtreeAssets } from './holeSubtreeModules'
 import type {
   RenderConfig,
   RenderAccumulators,
@@ -110,6 +112,13 @@ interface PublishPageOptions {
    */
   cssEmission?: 'inline' | 'external'
   /**
+   * How request-dependent nodes render. `'holes'` (default) emits
+   * `<instatic-hole>` placeholders the Layer C runtime hydrates per request;
+   * `'inline'` renders them in place from the supplied `loopData` — for a
+   * one-off render that already carries its request context (branch previews).
+   */
+  dynamicNodes?: 'holes' | 'inline'
+  /**
    * Pre-built site CSS bundle. Required when `cssEmission === 'external'`.
    * Computed once per published-snapshot via `buildSiteCssBundle(site, registry)`.
    */
@@ -131,15 +140,19 @@ interface PublishPageOptions {
    */
   runtimePackageImportmap?: PublishedRuntimePackageImportmap
   /**
-   * Monotonic publish version from `server/publish/publishState.ts`.
-   * Stamped into every `<instatic-hole data-instatic-version>` attribute so the hole
-   * runtime can detect stale placeholders after a re-publish. Pass
-   * `getPublishVersion()` from `publishState.ts` at the call site — this
-   * keeps `src/core/publisher/` free of imports from `server/`.
-   * Defaults to `0` when omitted (holes will always get a stale response
-   * on first fetch, which is safe — the next page load sees the real version).
+   * Fingerprint of the frozen published site, supplied by the server. Stamped
+   * into hole placeholders so cache invalidation cannot make unchanged pages
+   * stale. An omitted hash cannot hydrate from the public fragment endpoint.
    */
-  publishVersion?: number
+  snapshotHash?: string
+  /**
+   * Content hashes of the hole and loop runtime scripts, supplied by the
+   * server. Each is stamped as `?v=` on its runtime's script tag so the URL
+   * changes exactly when the runtime does. Omitted (editor and tool renders
+   * that have no server asset to name): the tag carries no query.
+   */
+  holeRuntimeVersion?: string
+  loopRuntimeVersion?: string
   /**
    * Editor-only: annotate each node's outermost emitted element with
    * `uid="<id>"`. Default off — real publishes emit clean, id-less
@@ -148,12 +161,16 @@ interface PublishPageOptions {
    */
   annotateNodeIds?: boolean
   /**
-   * Per-entry SEO overrides (title/description/dates) for a CMS post-type
-   * render — a blog post's own `seoTitle`/`seoDescription`/`pubDate` cells,
-   * threaded in by `renderPublishedDataRowTemplate`. Absent for ordinary
-   * pages, which render exactly as before.
+   * Per-render `<head>` overrides that outrank the page and site settings.
+   *
+   * Post-type entries carry their own authored SEO title / description
+   * (`seoTitle` / `seoDescription`). Those belong to the row, not to the
+   * composed template `Page`, and they must not be written onto
+   * `page.title` — that value also feeds the `{page.title}` binding and has
+   * to keep rendering the entry's real title. The entry render paths pass
+   * them here instead.
    */
-  entryMeta?: EntryMetaOverrides
+  documentMeta?: DocumentMetaOverride
 }
 
 /**
@@ -184,6 +201,7 @@ function buildStyleHead(
   site: SiteDocument,
   page: Page,
   cssMap: Map<string, string>,
+  registry: IModuleRegistry,
 ): string {
   if (cssEmission === 'external') {
     if (!options.cssBundle) {
@@ -211,7 +229,7 @@ function buildStyleHead(
 
   const frameworkCss = buildSiteFrameworkCss(site)
   const moduleCss = Array.from(cssMap.values()).join('\n')
-  const classCss = collectClassCSS(site, { mediaAssets: options.mediaAssets })
+  const classCss = collectClassCSS(site, registry, { mediaAssets: options.mediaAssets })
   const userCss = collectUserStylesheetCss(site, page)
   // Same cascade order as the external-link path: user CSS comes last so it
   // wins specificity ties against the class registry. Neutralise `</style>` in
@@ -219,7 +237,7 @@ function buildStyleHead(
   // break out of the <style> element (ISS-007). sanitizeModuleCSS is idempotent,
   // so re-running it over already-sanitised module CSS is harmless.
   const allCss = sanitizeModuleCSS(
-    [PUBLISHER_RESET_CSS, frameworkCss, moduleCss, classCss, userCss].filter(Boolean).join('\n'),
+    [PUBLISHER_LAYERED_RESET_CSS, frameworkCss, moduleCss, classCss, userCss].filter(Boolean).join('\n'),
   )
   return `  <style>\n${allCss}\n  </style>\n`
 }
@@ -252,7 +270,7 @@ function composeTemplateContext(
   const provided = incoming ?? { entryStack: [] }
   const pageFrame = provided.page ?? buildPageFrame(page)
   return {
-    entryStack: provided.entryStack,
+    ...provided,
     page: pageFrame,
     site: provided.site ?? buildSiteFrame(site),
     route: provided.route ?? buildRouteFrame(pageFrame.permalink),
@@ -304,89 +322,6 @@ function bodyHtmlAttributes(value: unknown): string {
 }
 
 /**
- * Per-entry SEO overrides, supplied when publishing a CMS row through an
- * entry template (e.g. a blog post). Absent for ordinary pages, which fall
- * back to site-wide settings exactly as before.
- */
-export interface EntryMetaOverrides {
-  /** Row-level SEO title. Wins over `settings.metaTitle` — a post's own
-   *  title is more specific than the site-wide default. */
-  seoTitle?: string
-  /** Row-level SEO description. There is no row-level fallback today, so
-   *  this is the ONLY way a post gets its own `<meta name="description">` —
-   *  `settings.metaDescription` is a single site-wide value. */
-  seoDescription?: string
-  /** ISO 8601 date/datetime. Presence is what triggers JSON-LD emission. */
-  datePublished?: string
-  dateModified?: string
-  /** BlogPosting `headline`. Defaults to the resolved page title. */
-  headline?: string
-}
-
-/**
- * `<head>` metadata tags derived from site settings + page (+ optional
- * per-entry overrides for CMS post-type renders).
- *
- * - `title` falls back through entryMeta.seoTitle → metaTitle → page.title
- *   → site.name.
- * - `description` falls back through entryMeta.seoDescription →
- *   settings.metaDescription (no row-level fallback existed before this).
- * - `structuredData` is empty unless `entryMeta.datePublished` is set —
- *   ordinary pages never had dates to publish and keep emitting nothing.
- * - URL-typed settings (faviconUrl) are validated by
- *   isSafeUrl() (blocks `javascript:` / `vbscript:` schemes) and then
- *   escapeHtml()'d for safe attribute interpolation.
- * - `lang` honours WCAG 2.1 AA SC 3.1.1 and escapes the BCP-47 tag
- *   because settings.language is user-controlled.
- */
-interface DocumentMetaTags {
-  pageTitle: string
-  metaDesc: string
-  favicon: string
-  langAttr: string
-  structuredData: string
-}
-
-/** Escapes `<` so `</script>` can't break out of the JSON-LD block — the
- * one character JSON.stringify doesn't escape that HTML parsing cares about. */
-function jsonLdSafe(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, '\\u003c')
-}
-
-function buildDocumentMetaTags(
-  site: SiteDocument,
-  page: Page,
-  entryMeta?: EntryMetaOverrides,
-): DocumentMetaTags {
-  const { settings } = site
-  const description = entryMeta?.seoDescription ?? settings.metaDescription
-  const metaDesc = description
-    ? `\n  <meta name="description" content="${escapeHtml(description)}">`
-    : ''
-  const favicon =
-    settings.faviconUrl && isSafeUrl(settings.faviconUrl)
-      ? `\n  <link rel="icon" href="${escapeHtml(settings.faviconUrl)}">`
-      : ''
-  const resolvedTitle = entryMeta?.seoTitle ?? settings.metaTitle ?? page.title ?? site.name
-  const structuredData = entryMeta?.datePublished
-    ? `\n  <script type="application/ld+json">${jsonLdSafe({
-        '@context': 'https://schema.org',
-        '@type': 'BlogPosting',
-        headline: entryMeta.headline ?? resolvedTitle,
-        datePublished: entryMeta.datePublished,
-        ...(entryMeta.dateModified ? { dateModified: entryMeta.dateModified } : {}),
-      })}</script>`
-    : ''
-  return {
-    pageTitle: escapeHtml(resolvedTitle),
-    metaDesc,
-    favicon,
-    langAttr: escapeHtml(settings.language ?? 'en'),
-    structuredData,
-  }
-}
-
-/**
  * Runtime / importmap / loop-runtime `<script>` tags + the flags the CSP
  * builder needs. Centralising every "do we need a script tag?" branch in
  * one place keeps publishPage straight-line and makes adding a new
@@ -401,6 +336,11 @@ interface RuntimeAssetsBlock {
   importmapTag: string
   importmap: PublishedRuntimePackageImportmap | undefined
   anyScriptTag: boolean
+}
+
+/** `?v=<version>` for a runtime script URL, or nothing when no version was supplied. */
+function runtimeVersionQuery(version: string | undefined): string {
+  return version ? `?v=${encodeURIComponent(version)}` : ''
 }
 
 function buildRuntimeAssetsBlock(
@@ -419,7 +359,7 @@ function buildRuntimeAssetsBlock(
   const hasInfiniteLoops = acc.infiniteLoopIds.size > 0
   const loopEndpointBaseUrl = options.loopEndpointBaseUrl ?? '/_instatic/loop/'
   const loopRuntimeScript = hasInfiniteLoops
-    ? `  <script type="module" src="/_instatic/assets/loop-runtime.js" data-instatic-loop-endpoint="${escapeHtml(loopEndpointBaseUrl)}" defer></script>`
+    ? `  <script type="module" src="/_instatic/assets/loop-runtime.js${runtimeVersionQuery(options.loopRuntimeVersion)}" data-instatic-loop-endpoint="${escapeHtml(loopEndpointBaseUrl)}"></script>`
     : ''
 
   // Hole runtime — injected into <head> (not body-end) so IntersectionObserver
@@ -427,11 +367,11 @@ function buildRuntimeAssetsBlock(
   // was actually rendered during the walk (tracked via acc.holeNodeIds) — no
   // idle JS for fully-static pages.
   const hasHoles = acc.holeNodeIds.size > 0
-  // Version the runtime URL with publishVersion so a CMS update busts the
-  // browser cache (the asset is served `max-age=3600`); the runtime endpoint
-  // ignores the query string.
+  // Both runtime URLs carry the runtime's content hash, so each changes
+  // exactly when its runtime does; the endpoint caches a response only under
+  // the URL that names the body it serves.
   const holeRuntimeScript = hasHoles
-    ? `  <script type="module" src="/_instatic/hole-runtime.js?v=${options.publishVersion ?? 0}" defer></script>`
+    ? `  <script type="module" src="/_instatic/hole-runtime.js${runtimeVersionQuery(options.holeRuntimeVersion)}" defer></script>`
     : ''
 
   // Site-dependency importmap. When present we emit a `<script type="importmap">`
@@ -494,9 +434,8 @@ interface AssembledDocumentParts {
   langAttr: string
   csp: string
   pageTitle: string
-  metaDesc: string
-  favicon: string
-  structuredData: string
+  /** Page/site head tags after `<title>` (see `./headTags`), or ''. */
+  headTags: string
   styleHeadHtml: string
   importmapTag: string
   headRuntimeScripts: string
@@ -515,7 +454,7 @@ function assembleHtmlDocument(parts: AssembledDocumentParts): string {
     `<head>\n` +
     `  <meta charset="UTF-8">\n` +
     `  <meta name="viewport" content="width=device-width, initial-scale=1.0">${parts.csp}\n` +
-    `  <title>${parts.pageTitle}</title>${parts.metaDesc}${parts.favicon}${parts.structuredData}\n` +
+    `  <title>${parts.pageTitle}</title>${parts.headTags}\n` +
     parts.styleHeadHtml +
     lineOrEmpty(parts.importmapTag) +
     lineOrEmpty(parts.headRuntimeScripts) +
@@ -554,7 +493,14 @@ export function publishPage(
   // Layer C: classify every node as static or dynamic before walking the tree.
   // Dynamic node ids are threaded into the RenderConfig so renderNode can
   // emit <instatic-hole> placeholders instead of recursing.
-  const dynamicNodeIds = findDynamicNodeIds(page, site, registry)
+  const dynamicNodeIds = options.dynamicNodes === 'inline'
+    ? new Set<string>()
+    : findDynamicNodeIds(page, site, registry, { visitorKnown: options.templateContext?.member !== undefined })
+
+  // Composed once per page render: the walker reads it through the config,
+  // and the <head> builder interpolates {source.field} tokens in the
+  // title/description against the same frames.
+  const templateContext = composeTemplateContext(page, site, options.templateContext)
 
   // Read-only inputs of this render pass. A renderer that needs a different
   // page (VC ref) or template frame (loop iteration) derives a child config —
@@ -564,11 +510,11 @@ export function publishPage(
     site,
     registry,
     breakpointId: options.breakpointId,
-    templateContext: composeTemplateContext(page, site, options.templateContext),
+    templateContext,
     loopData: options.loopData,
     mediaAssets: options.mediaAssets,
     dynamicNodeIds: dynamicNodeIds.size > 0 ? dynamicNodeIds : undefined,
-    publishVersion: options.publishVersion ?? 0,
+    snapshotHash: options.snapshotHash ?? '',
     annotateNodeIds: options.annotateNodeIds,
   }
 
@@ -594,10 +540,12 @@ export function publishPage(
   // Per-page module-JS candidates: render-emitted ids ∪ static hole-subtree
   // ids. Hole subtrees are NOT rendered here, so the static walk is the only
   // way to know what their request-time fragments will need.
+  const deferred = collectHoleSubtreeAssets(page, site, acc.holeNodeIds)
+  for (const id of deferred.infiniteLoopIds) acc.infiniteLoopIds.add(id)
   const jsModuleIds = [
     ...new Set([
       ...acc.jsMap.keys(),
-      ...collectHoleSubtreeModuleIds(page, site, dynamicNodeIds),
+      ...deferred.moduleIds,
     ]),
   ].sort()
 
@@ -610,19 +558,23 @@ export function publishPage(
     site,
     page,
     acc.cssMap,
+    registry,
   )
 
-  const meta = buildDocumentMetaTags(site, page, options.entryMeta)
+  const head = buildDocumentHead(site, page, templateContext, options.documentMeta)
+  for (const [directive, sources] of head.cspSources) {
+    const merged = acc.cspSources.get(directive) ?? new Set<string>()
+    for (const source of sources) merged.add(source)
+    acc.cspSources.set(directive, merged)
+  }
   const runtime = buildRuntimeAssetsBlock(options, acc)
   const csp = buildContentSecurityPolicy(runtime.anyScriptTag, runtime.importmap, acc.cspSources)
 
   const html = assembleHtmlDocument({
-    langAttr: meta.langAttr,
+    langAttr: head.langAttr,
     csp,
-    pageTitle: meta.pageTitle,
-    metaDesc: meta.metaDesc,
-    favicon: meta.favicon,
-    structuredData: meta.structuredData,
+    pageTitle: head.pageTitle,
+    headTags: head.tags,
     styleHeadHtml,
     importmapTag: runtime.importmapTag,
     headRuntimeScripts: runtime.headRuntimeScripts,

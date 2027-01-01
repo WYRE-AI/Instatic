@@ -1,4 +1,5 @@
 import type { DataRow, DataTable } from '@core/data/schemas'
+import { holdsSiteDocuments } from '@core/data/systemTableGuard'
 import type { CmsCurrentUser } from '@core/persistence'
 import type { CoreCapability } from '@core/capabilities'
 import type { AdminWorkspace } from './workspace'
@@ -37,12 +38,6 @@ const PLUGIN_READ_CAPABILITIES: CoreCapability[] = [
   'plugins.configure',
   'plugins.install',
   'plugins.lifecycle',
-]
-
-const RUNTIME_STORAGE_CAPABILITIES: CoreCapability[] = [
-  'runtime.dependencies',
-  'storage.elect',
-  'storage.migrate',
 ]
 
 export function hasCapability(user: CmsCurrentUser | null, capability: CoreCapability): boolean {
@@ -88,6 +83,16 @@ export function canEditStyle(user: CmsCurrentUser | null): boolean {
   return hasCapability(user, 'site.style.edit')
 }
 
+/**
+ * Install, remove and re-declare the site's npm dependencies (Dependencies
+ * panel, runtime-import fixes). Browsing the registry only needs `site.read`.
+ * Null session = unrestricted, like every other editor gate here.
+ */
+export function canManageRuntimeDependencies(user: CmsCurrentUser | null): boolean {
+  if (!user) return true
+  return hasCapability(user, 'runtime.dependencies')
+}
+
 /** Caller can save the draft site in any form (structure + content + style). */
 export function canSaveDraftSite(user: CmsCurrentUser | null): boolean {
   if (!user) return true
@@ -101,10 +106,6 @@ function ownsDataRow(user: CmsCurrentUser | null, row: DataRow | null): boolean 
 
 function canAccessContent(user: CmsCurrentUser | null): boolean {
   return hasAnyCapability(user, CONTENT_ACCESS_CAPABILITIES)
-}
-
-export function canAccessDataRows(user: CmsCurrentUser | null): boolean {
-  return canAccessContent(user)
 }
 
 export function canCreateContent(user: CmsCurrentUser | null): boolean {
@@ -124,6 +125,19 @@ export function canEditAnyContent(user: CmsCurrentUser | null): boolean {
 
 export function canEditContentEntry(user: CmsCurrentUser | null, row: DataRow | null): boolean {
   return canEditAnyContent(user) || (ownsDataRow(user, row) && hasCapability(user, 'content.edit.own'))
+}
+
+/**
+ * Pages, components and layouts are rows, but changing one is a site edit:
+ * the server also asks for `site.structure.edit` to change, move or delete
+ * it, and `pages.publish` to change whether it is public.
+ */
+export function canRestructureRowsOf(user: CmsCurrentUser | null, table: Pick<DataTable, 'system' | 'kind'>): boolean {
+  return !holdsSiteDocuments(table) || hasCapability(user, 'site.structure.edit')
+}
+
+export function canPublishRowsOf(user: CmsCurrentUser | null, table: Pick<DataTable, 'system' | 'kind'>): boolean {
+  return !holdsSiteDocuments(table) || hasCapability(user, 'pages.publish')
 }
 
 export function canPublishContentEntry(user: CmsCurrentUser | null, row: DataRow | null): boolean {
@@ -170,9 +184,13 @@ export function canManageTable(user: CmsCurrentUser | null, table: Pick<DataTabl
   return hasCapability(user, table.system ? 'data.system.tables.manage' : 'data.custom.tables.manage')
 }
 
-/** Caller can move a row from one table to another (`PATCH /rows/:id/table`). */
-export function canMoveDataRow(user: CmsCurrentUser | null): boolean {
-  return hasCapability(user, 'data.rows.move')
+/**
+ * Caller can move an entry to another table (`PATCH /rows/:id/table`). A
+ * public one is published where it lands, so it takes publishing rights too.
+ */
+export function canMoveContentEntry(user: CmsCurrentUser | null, row: DataRow | null): boolean {
+  const isPublic = row?.status === 'published' || row?.status === 'scheduled'
+  return hasCapability(user, 'data.rows.move') && canEditContentEntry(user, row) && (!isPublic || canPublishContentEntry(user, row))
 }
 
 /** Caller can export a SiteBundle and read the import preview. */
@@ -245,7 +263,7 @@ export function canUseAiChat(user: CmsCurrentUser | null): boolean {
 // ---------------------------------------------------------------------------
 
 function canAccessUsersWorkspace(user: CmsCurrentUser | null): boolean {
-  return hasAnyCapability(user, ['users.manage', 'roles.manage', 'audit.read'])
+  return hasAnyCapability(user, ['users.manage', 'members.read', 'members.manage', 'roles.manage', 'audit.read'])
 }
 
 function canAccessAiWorkspace(user: CmsCurrentUser | null): boolean {
@@ -282,6 +300,8 @@ export function canAccessWorkspace(user: CmsCurrentUser | null, workspace: Admin
       return canAccessDataWorkspace(user)
     case 'media':
       return canReadMedia(user)
+    case 'branchReview':
+      return hasCapability(user, 'site.read')
     case 'plugins':
     case 'pluginPage':
       return canAccessPluginsWorkspace(user)
@@ -289,6 +309,8 @@ export function canAccessWorkspace(user: CmsCurrentUser | null, workspace: Admin
       return canAccessUsersWorkspace(user)
     case 'ai':
       return canAccessAiWorkspace(user)
+    case 'email':
+      return hasCapability(user, 'mail.manage')
     case 'account':
       // Self-targeted page — every authenticated user can manage their own
       // profile + devices. Anonymous visitors fall through to false.
@@ -300,7 +322,7 @@ export function firstAccessibleWorkspace(user: CmsCurrentUser | null): AdminWork
   // Dashboard comes first — it's the canonical admin home. Falls through to
   // the next accessible workspace for users whose role doesn't grant
   // `dashboard.read` (rare; only happens with hand-edited custom roles).
-  const order: AdminWorkspace[] = ['dashboard', 'site', 'content', 'data', 'media', 'plugins', 'users', 'ai']
+  const order: AdminWorkspace[] = ['dashboard', 'site', 'content', 'data', 'media', 'plugins', 'users', 'ai', 'email']
   return order.find((workspace) => canAccessWorkspace(user, workspace)) ?? null
 }
 
@@ -322,6 +344,10 @@ export function workspacePath(workspace: AdminWorkspace): string {
       return '/admin/users'
     case 'ai':
       return '/admin/ai'
+    case 'email':
+      return '/admin/email'
+    case 'branchReview':
+      return '/admin/site'
     case 'pluginPage':
       return '/admin/plugins'
     case 'account':
@@ -329,8 +355,11 @@ export function workspacePath(workspace: AdminWorkspace): string {
   }
 }
 
-// Reference unused imports so the linter doesn't strip them when not consumed
-// downstream yet (RUNTIME_STORAGE_CAPABILITIES is here for symmetry — the
-// runtime workspace doesn't currently have its own canAccess gate because
-// there is no dedicated runtime workspace; storage admin lives under media).
-void RUNTIME_STORAGE_CAPABILITIES
+/**
+ * Whoever decides where the site's mail goes receives every reset link, so
+ * the server lets only the owner change it. `null` (no session, tests) is
+ * unrestricted, as elsewhere in this file.
+ */
+export function canChangeMailDelivery(user: CmsCurrentUser | null): boolean {
+  return user === null || user.role.slug === 'owner'
+}

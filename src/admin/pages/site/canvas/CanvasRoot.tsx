@@ -22,22 +22,29 @@
  * - prefers-reduced-motion: CSS transitions are disabled for users who opt out
  */
 
-import { lazy, Suspense, useContext, useEffect, useEffectEvent, useRef } from 'react'
-import { useEditorStore, selectActiveCanvasPage, selectRightSidebarExpanded } from '@site/store/store'
-import type { Breakpoint } from '@core/page-tree'
-import { registry } from '@core/module-engine'
-import { getNodeDisplayName } from '@core/page-tree'
+import { lazy, Suspense, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { hasPluginLivePreview, subscribePluginLivePreview } from '@core/plugins/livePreview'
+import { useEditorStore, selectActiveCanvasPage, selectPropertiesPanelVisible, selectRightSidebarExpanded } from '@site/store/store'
+import type { Breakpoint, PageNode } from '@core/page-tree'
+import { isMobileViewport, useMobileViewport } from '@admin/lib/mobileViewport'
+import { canReadMedia } from '@admin/access'
+import { PhoneImageAction } from './PhoneImageAction'
+import { inlineTextEditSpec } from '@site/store/slices/inlineEditSlice'
+import { MoreHorizontalSolidIcon } from 'pixel-art-icons/icons/more-horizontal-solid'
+import { Button } from '@ui/components/Button'
 import { ErrorBoundary } from '@ui/components/ErrorBoundary'
 import { SpotlightContext } from '@admin/spotlight/spotlightContext'
-import { getKeybindingForCommand } from '@admin/spotlight/keybindings'
 import { useCanvas } from '@site/hooks/useCanvas'
 import { useEditorPermissions } from '@site/editorPermissionsContext'
 import { CanvasTransformLayer } from './CanvasTransformLayer'
-import { CanvasLiveSurface } from './CanvasLiveSurface'
+import { CanvasLiveSurface, type PreviewScale } from './CanvasLiveSurface'
 import { AgentSnapshotFrame } from './AgentSnapshotFrame'
 import { useRuntimeScriptBuild } from './useRuntimeScriptBuild'
+import { useCanvasToolbarLayout } from './useCanvasToolbarLayout'
+import { useCanvasHistoryShortcuts } from './useCanvasHistoryShortcuts'
 import { CanvasNotch } from './CanvasNotch'
 import { CanvasModeToggle } from './CanvasModeToggle'
+import { panSelectedCanvasNodeIntoView } from './revealSelectedCanvasNode'
 import { CanvasContextSelector } from './CanvasContextSelector'
 import { useCurrentAdminUser } from '@admin/sessionContext'
 import { usePublishEditorPresence } from '@site/collab/awarenessState'
@@ -52,12 +59,14 @@ import { CanvasRenameDialog } from './CanvasRenameDialog'
 import { useCanvasRenameDialog } from './useCanvasRenameDialog'
 import { CanvasLayerContextMenu } from './CanvasLayerContextMenu'
 import { useCanvasLayerContextMenu } from './useCanvasLayerContextMenu'
-import { useCanvasKeyboardShortcuts } from './useCanvasKeyboardShortcuts'
+import { useCanvasDocumentShortcuts, useCanvasKeyboardShortcuts } from './useCanvasKeyboardShortcuts'
 import { clientPointToEditorDoc } from './canvasDomGeometry'
-import { useConfirmDelete } from '@admin/shared/dialogs/ConfirmDeleteDialog'
+import { useRequestDeleteNode } from './useRequestDeleteNode'
 import { useEditorPreference, readEditorSelectPreference } from '@site/preferences/editorPreferences'
+import { useAppPairPreview } from './useAppPairPreview'
 import { useTemplatePreviewContext } from '@site/hooks/useTemplatePreviewContext'
 import styles from './CanvasRoot.module.css'
+import { userDisplayLabel } from '@core/users/displayName'
 
 const VisualComponentModeControl = lazy(() =>
   import('./VisualComponentModeControl').then((module) => ({ default: module.default })),
@@ -80,7 +89,15 @@ interface CanvasRootProps {
   editable?: boolean
 }
 
+function phoneContentAction(node: PageNode | undefined, canBrowseImages: boolean) {
+  if (!node || node.hidden) return null
+  if (node.moduleId === 'base.image' && canBrowseImages && !node.locked && !node.dynamicBindings?.src) return 'image'
+  const spec = inlineTextEditSpec(node)
+  return spec && typeof node.props[spec.prop] === 'string' ? 'text' : null
+}
+
 export function CanvasRoot({ editable = true }: CanvasRootProps) {
+  useCanvasHistoryShortcuts(editable)
   const transformLayerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
   const spotlight = useContext(SpotlightContext)
@@ -92,7 +109,10 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
     currentUser
       ? {
           id: currentUser.id,
-          name: currentUser.displayName,
+          // Never empty: an admin without a display name would otherwise
+          // publish no presence at all (peers saw no cursor, and the
+          // "someone else is editing" guards never fired).
+          name: userDisplayLabel(currentUser),
           avatarUrl: currentUser.avatarUrl,
           gravatarHash: currentUser.gravatarHash,
         }
@@ -103,11 +123,19 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   const canvasPage = useEditorStore(selectActiveCanvasPage)
   const breakpoints = useEditorStore((s) => s.site?.breakpoints ?? EMPTY_BREAKPOINTS)
   const activeBreakpointId = useEditorStore((s) => s.activeBreakpointId)
-  const canvasView = useEditorStore((s) => s.canvasView)
+  const isEmail = useEditorStore((s) => s.editorSurface === 'email')
+  const savedView = useEditorStore((s) => s.canvasView)
+  const dockedPreview = useSyncExternalStore(subscribePluginLivePreview, hasPluginLivePreview)
+  const [previewScale, setPreviewScale] = useState<PreviewScale>('fit')
+  // An email has no live page behind it and never runs scripts.
+  const canvasView = isEmail ? 'design' : dockedPreview ? 'live' : savedView
   const agentSnapshotCaptureRequest = useEditorStore((s) => s.agentSnapshotCaptureRequest)
-  const rightSidebarExpanded = useEditorStore(selectRightSidebarExpanded)
+  const phone = useMobileViewport()
+  const rightSidebarExpanded = useEditorStore(phone ? selectPropertiesPanelVisible : selectRightSidebarExpanded)
   const isLive = canvasView === 'live'
-  const runScripts = useEditorStore((s) => s.runScripts)
+  // Hand tool: a left-drag pans the design canvas. Live frames scroll natively.
+  const handToolActive = useEditorStore((s) => s.canvasMode === 'pan') && !isLive
+  const runScripts = useEditorStore((s) => s.runScripts && s.editorSurface === 'site')
   // selectedNodeId is needed here for canvas-level keyboard shortcuts (Delete, Ctrl+D).
   // hoveredNodeId is NOT subscribed here — NodeRenderer handles its own hover state
   // via per-node selectors to avoid O(N) re-renders on every hover event (#495).
@@ -115,7 +143,6 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   const selectNode = useEditorStore((s) => s.selectNode)
   const hoverNode = useEditorStore((s) => s.hoverNode)
   const clearSelection = useEditorStore((s) => s.clearSelection)
-  const deleteNode = useEditorStore((s) => s.deleteNode)
   // Multi-select: keyboard shortcuts dispatch the *Nodes batch actions when a
   // multi-selection is active so a single Ctrl+D / Delete / Cmd+C/X/V acts on
   // every selected layer in one undo step.
@@ -135,9 +162,10 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   const setActiveDocument = useEditorStore((s) => s.setActiveDocument)
   const activeDocument = useEditorStore((s) => s.activeDocument)
   const {
-    context: templatePreviewContext,
+    context: pagePreviewContext,
     loading: templatePreviewContextLoading,
   } = useTemplatePreviewContext(canvasPage)
+  const { templatePreviewContext, stateControl } = useAppPairPreview(canvasPage, pagePreviewContext)
   const agentSnapshotBreakpoint = agentSnapshotCaptureRequest
     ? breakpoints.find((breakpoint) => breakpoint.id === agentSnapshotCaptureRequest.breakpointId) ?? null
     : null
@@ -145,6 +173,26 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   //   canEditContent → double-click inline text editing
   //   canEditStyle / canEditStructure → properties sidebar
   const permissions = useEditorPermissions()
+  const editingText = useEditorStore((s) => s.activeInlineEdit !== null)
+  const canShowContentActions = useEditorStore((s) =>
+    s.selectedNodeIds.length === 1 && s.propertiesPanel.collapsed &&
+    !s.collapsedBreakpointIds.includes(s.activeBreakpointId),
+  )
+  const endInlineEdit = useEditorStore((s) => s.endInlineEdit)
+  const setPropertiesPanel = useEditorStore((s) => s.setPropertiesPanel)
+  const phoneContentEnabled = phone && !isLive && editable && permissions.canEditContent
+  const canBrowseImages = canReadMedia(currentUser)
+  const selectedNode = selectedNodeId ? canvasPage?.nodes[selectedNodeId] : undefined
+  const action = phoneContentAction(selectedNode, canBrowseImages)
+  const showPhoneContentActions = phoneContentEnabled && canShowContentActions && selectedNodeId &&
+    action &&
+    breakpoints.some((bp) => bp.id === activeBreakpointId && bp.previewFrame !== false)
+  const phoneEditing = phone && editingText
+  const showContext = breakpoints.length > 0 && !isLive && !phoneEditing && (phone || rightSidebarExpanded) && (permissions.canEditStyle || permissions.canEditStructure)
+  const toolbarLayout = useCanvasToolbarLayout(canvasRef, editable && !phoneEditing, showContext, phone)
+  const compactChrome = toolbarLayout !== 'expanded'
+  const [layerActionsFor, setLayerActionsFor] = useState<string | null>(null)
+  const showLayerActions = layerActionsFor !== null && layerActionsFor === selectedNodeId
   // Auto-dim non-active breakpoints when a layer is selected and the
   // properties panel is open — gated by the `dimInactiveBreakpoints` user
   // preference so designers comparing breakpoints side-by-side can keep
@@ -157,25 +205,7 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   // Routes destructive actions through the editor's central confirm dialog.
   // When the `confirmBeforeDelete` preference is off, the commit callback
   // runs synchronously — same behaviour as before this preference existed.
-  const confirmDelete = useConfirmDelete()
-  const requestDeleteNode = (nodeId: string) => {
-    const page = canvasPage
-    if (!page) return
-    const node = page.nodes[nodeId]
-    const definition = node ? registry.get(node.moduleId) : undefined
-    const label = node
-      ? getNodeDisplayName(node, definition, useEditorStore.getState().site?.visualComponents)
-      : 'this layer'
-    confirmDelete({
-      title: 'Delete layer?',
-      description: `${label} and any of its children will be removed. This can be undone with Ctrl/Cmd+Z.`,
-      confirmLabel: 'Delete',
-      commit: () => {
-        deleteNode(nodeId)
-        if (nodeId === useEditorStore.getState().selectedNodeId) clearSelection()
-      },
-    })
-  }
+  const requestDeleteNode = useRequestDeleteNode()
 
   // Canvas gesture hook (pan/zoom). Disabled in preview mode — preview owns
   // its own surface (CanvasLiveSurface) and pan/zoom is meaningless on a
@@ -183,7 +213,7 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   // silently mutating transformRef while in preview, which would otherwise
   // make the design canvas visibly jump on the first interaction after
   // returning from preview.
-  const { bind, handleKeyDown: canvasKeyDown, panBy, centerOnBreakpointFrame } = useCanvas({
+  const { bind, handleKeyDown: canvasKeyDown, panBy, centerOnBreakpointFrame, fitAllFrames, atFit } = useCanvas({
     canvasRootRef: canvasRef,
     transformLayerRef,
     enabled: !isLive,
@@ -212,8 +242,8 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
   // and depending on the object would re-run this effect — cancelling the
   // in-flight retry before it fires — on every keystroke during load. Keying on
   // the id (null during the skeleton phase) means we run once per document:
-  // ordinary editing never yanks the canvas, and breakpoint switches (toolbar,
-  // node clicks) keep the designer's place.
+  // ordinary edits and clicks inside frames preserve the designer's place.
+  // Explicit picker navigation reveals its target separately.
   //
   // We retry on a short timer rather than requestAnimationFrame because the
   // frames mount a few ticks after the effect runs (the per-frame iframes lay
@@ -236,12 +266,30 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
       const targetId = canvasPageId
         ? useEditorStore.getState().activeBreakpointId
         : readEditorSelectPreference('defaultBreakpoint')
-      if (centerOnBreakpointFrame(targetId) || attempts++ >= MAX_ATTEMPTS) return
+      const { editorSurface } = useEditorStore.getState()
+      // An email's two widths are designed together, so they open together.
+      const shown = editorSurface === 'email' && !isMobileViewport() ? fitAllFrames() : centerOnBreakpointFrame(targetId)
+      if (shown || attempts++ >= MAX_ATTEMPTS) return
       timerId = setTimeout(tryCenter, RETRY_MS)
     }
     tryCenter()
     return () => clearTimeout(timerId)
-  }, [canvasPageId, isLive, centerOnBreakpointFrame])
+  }, [canvasPageId, isLive, centerOnBreakpointFrame, fitAllFrames])
+
+  // A side panel that opens or closes changes the room an email has. It is
+  // fitted again, unless its author chose a zoom or place of their own.
+  useEffect(() => {
+    const root = canvasRef.current
+    if (!isEmail || !root) return
+    let width = root.clientWidth
+    const observer = new ResizeObserver(() => {
+      if (root.clientWidth === width) return
+      width = root.clientWidth
+      if (!isMobileViewport() && atFit()) fitAllFrames()
+    })
+    observer.observe(root)
+    return () => observer.disconnect()
+  }, [isEmail, atFit, fitAllFrames])
 
   // ─── Modals & overlays ─────────────────────────────────────────────────────
 
@@ -280,7 +328,9 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
       : e.metaKey || e.ctrlKey
         ? 'toggle'
         : 'replace'
-    selectNode(nodeId, mode)
+    const preservePropertiesPanelCollapse = phoneContentEnabled && mode === 'replace' &&
+      Boolean(phoneContentAction(selectActiveCanvasPage(useEditorStore.getState())?.nodes[nodeId], canBrowseImages))
+    selectNode(nodeId, mode, { propertiesPanel: preservePropertiesPanelCollapse ? 'preserve' : 'open' })
     setFocusedPanel('canvas')
   }
 
@@ -360,55 +410,20 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
     runShortcut: spotlight?.runShortcut,
   })
 
-  const requestDeleteSelectionFromShortcut = useEffectEvent((
-    currentSelectedNodeId: string,
-    currentIds: readonly string[],
-  ) => {
-    if (currentIds.length > 1) {
-      deleteNodes([...currentIds])
-      clearSelection()
-    } else {
-      requestDeleteNode(currentSelectedNodeId)
-    }
+  useCanvasDocumentShortcuts({
+    canvasRef,
+    enabled: editable && !isLive,
+    requestDeleteNode,
+    deleteNodes,
+    clearSelection,
   })
-
-  useEffect(() => {
-    if (isLive || !editable) return
-    const deleteBinding = getKeybindingForCommand('layers.delete')
-    if (!deleteBinding) return
-
-    const isCanvasEvent = (event: KeyboardEvent) => {
-      const target = event.target
-      if (target instanceof Element && canvasRef.current?.contains(target)) return true
-      const activeElement = document.activeElement
-      return activeElement instanceof Element && canvasRef.current?.contains(activeElement)
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return
-      if (useEditorStore.getState().activeInlineEdit) return
-      if (!deleteBinding.match(event)) return
-      if (!isCanvasEvent(event)) return
-
-      const state = useEditorStore.getState()
-      const currentIds = state.selectedNodeIds
-      const currentSelectedNodeId = state.selectedNodeId
-      if (!currentSelectedNodeId) return
-
-      event.preventDefault()
-      event.stopPropagation()
-
-      requestDeleteSelectionFromShortcut(currentSelectedNodeId, currentIds)
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [editable, isLive])
 
   // ─── Canvas background click → deselect ───────────────────────────────────
 
   const handleCanvasClick = () => {
     contextMenu.close()
+    // The Hand tool only pans; a tap on the empty canvas keeps the selection.
+    if (handToolActive) return
     clearSelection()
   }
 
@@ -445,8 +460,11 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
           tabIndex={0}
           data-testid="canvas-root"
           data-instatic-canvas-root="true"
+          data-toolbar-layout={toolbarLayout}
           data-canvas-state={canvasPage ? 'canvas-ready' : 'canvas-empty'}
           data-canvas-view={canvasView}
+          data-canvas-tool={handToolActive ? 'pan' : undefined}
+          data-hide-layer-actions={phoneEditing || (showPhoneContentActions && !showLayerActions) || undefined}
           data-vc-mode={activeDocument?.kind === 'visualComponent' ? 'true' : undefined}
           onKeyDown={onCanvasKeyDown}
           onClick={onCanvasClick}
@@ -469,44 +487,104 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
             breakpoint iframe now — mounted per-frame by IframeFrameSurface
             so the canvas sees the same cascade the published page sees. */}
 
-          {/* Insert toolbar — shown in both design and live modes. Both are
-            editable surfaces (live reuses the same editable iframe + selection
-            overlay), so the notch's quick-insert and history controls apply
-            equally; only the frame layout differs (all frames vs. one). In live
-            mode the frame is flush with the top edge, so the notch auto-hides
-            (peek) and rolls down on hover instead of overlaying the page. */}
-          {editable && (
-            <CanvasNotch
-              peek={isLive}
-              floatingControl={
-                activeDocument?.kind === 'visualComponent' ? (
-                  <Suspense fallback={null}>
-                    <VisualComponentModeControl />
-                  </Suspense>
-                ) : canvasPage?.template?.enabled ? (
-                  <Suspense fallback={null}>
-                    <TemplateModeControl />
-                  </Suspense>
-                ) : null
-              }
-            />
+          {!phoneEditing && (
+            <div className={styles.canvasToolbar}>
+              {!isEmail && <CanvasModeToggle
+                scaleControl={dockedPreview ? { value: previewScale, onChange: setPreviewScale } : undefined}
+                peek={isLive && !dockedPreview}
+                scriptStatus={scriptBuild.status}
+                onRefreshScripts={scriptBuild.refresh}
+              />}
+              {editable && (isEmail || !dockedPreview) && (
+                <CanvasNotch
+                  peek={isLive}
+                  compact={compactChrome}
+                  floatingControl={
+                    stateControl ?? (activeDocument?.kind === 'visualComponent' ? (
+                      <Suspense fallback={null}>
+                        <VisualComponentModeControl />
+                      </Suspense>
+                    ) : canvasPage?.template?.enabled ? (
+                      <Suspense fallback={null}>
+                        <TemplateModeControl />
+                      </Suspense>
+                    ) : null)
+                  }
+                />
+              )}
+            </div>
           )}
 
-          {/* Design / Live view toggle — top-left chrome. In live mode this
-            also hosts inline breakpoint switcher buttons, and the toggle owns
-            the "Run scripts" switch + its build status / Refresh. */}
-          <CanvasModeToggle
-            peek={isLive}
-            scriptStatus={scriptBuild.status}
-            onRefreshScripts={scriptBuild.refresh}
-          />
+          {(phoneEditing || showPhoneContentActions) && (
+            <div
+              className={styles.phoneContentActions}
+              data-editing={phoneEditing}
+              role="group"
+              aria-label={action === 'image' ? 'Image editing' : 'Text editing'}
+              onClick={(event) => event.stopPropagation()}
+            >
+              {phoneEditing ? (
+                <Button
+                  variant="primary"
+                  size="lg"
+                  // Keep the inline editor focused until click. Canceling pointerdown also suppresses a WebKit touch click.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    endInlineEdit()
+                    clearSelection()
+                    hoverNode(null)
+                    canvasRef.current?.focus({ preventScroll: true })
+                  }}
+                >
+                  Done
+                </Button>
+              ) : selectedNodeId && (
+                <>
+                  {action === 'image' && selectedNode ? (
+                    <PhoneImageAction key={selectedNode.id} node={selectedNode} />
+                  ) : (
+                    <Button variant="primary" size="md" onClick={() => {
+                      setLayerActionsFor(null)
+                      startInlineEdit(selectedNodeId, activeBreakpointId)
+                    }}>
+                      Edit text
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="md" onClick={() => setPropertiesPanel({ collapsed: false })}>
+                    Properties
+                  </Button>
+                  {permissions.canEditStructure && (
+                    <Button
+                      variant="ghost"
+                      size="md"
+                      iconOnly
+                      aria-label="Layer actions"
+                      aria-expanded={showLayerActions}
+                      onClick={() => setLayerActionsFor(showLayerActions ? null : selectedNodeId)}
+                    >
+                      <MoreHorizontalSolidIcon size={14} aria-hidden="true" />
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           {/* The editing-context switcher targets per-context style overrides
               (viewports + custom conditions), so it's only meaningful for
               callers who can edit style or structure. Content-only Clients and
               pure Viewers get the same plain frames without this affordance. */}
-          {!isLive && rightSidebarExpanded && (permissions.canEditStyle || permissions.canEditStructure) && (
-            <CanvasContextSelector />
+          {showContext && (
+            <CanvasContextSelector
+              phone={phone}
+              compact={compactChrome}
+              onPickBreakpoint={(id) => {
+                setActiveBreakpoint(id)
+                if (!selectedNodeId || !panSelectedCanvasNodeIntoView(selectedNodeId)) {
+                  centerOnBreakpointFrame(id)
+                }
+              }}
+            />
           )}
 
           {/*
@@ -522,6 +600,7 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
           >
             {isLive ? (
               <CanvasLiveSurface
+                previewScale={dockedPreview ? previewScale : undefined}
                 page={canvasPage}
                 activeBreakpoint={activeBreakpoint}
                 templateContext={templatePreviewContext}
@@ -542,13 +621,8 @@ export function CanvasRoot({ editable = true }: CanvasRootProps) {
             )}
           </ErrorBoundary>
 
-          {/*
-          Plugin-registered canvas overlays. Mounted after the transform
-          layer so they paint above rendered nodes. Only active in design
-          (editable) mode — preview-mode canvases don't need overlays and
-          plugin code shouldn't paint over the visitor preview.
-        */}
-          {!isLive && editable && <PluginCanvasOverlayLayer />}
+          {/* Live surfaces render only overlays that opt in. */}
+          {editable && !isEmail && <PluginCanvasOverlayLayer live={isLive} />}
 
           {!isLive && editable && contextMenu.position && (
             <CanvasLayerContextMenu

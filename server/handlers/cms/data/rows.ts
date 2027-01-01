@@ -5,7 +5,8 @@
  *   GET    /admin/api/cms/data/rows/:id                 — read a single row
  *   PATCH  /admin/api/cms/data/rows/:id                 — save the draft cells
  *   DELETE /admin/api/cms/data/rows/:id                 — soft delete
- *   POST   /admin/api/cms/data/rows/:id/publish         — publish
+ *   POST   /admin/api/cms/data/rows/:id/publish         — publish (optional { publishedAt })
+ *   PATCH  /admin/api/cms/data/rows/:id/published-at    — set the publish date, backdating allowed
  *   PATCH  /admin/api/cms/data/rows/:id/status          — flip between draft/unpublished
  *   PATCH  /admin/api/cms/data/rows/:id/author          — reassign the author
  *   PATCH  /admin/api/cms/data/rows/:id/table           — move row to a new table
@@ -14,6 +15,7 @@
  * `runRouteTable` dispatcher (`../routeTable.ts`); one handler below per
  * `(method, pattern)` owns its own body-parsing and audit emission.
  */
+import { handleRowAttachments } from './attachments'
 import type { DbClient } from '../../../db/client'
 import type { AuthUser } from '../../../repositories/users'
 import type { DataRow } from '@core/data/schemas'
@@ -25,7 +27,6 @@ import {
 } from '../../../publish/contentEvents'
 import {
   cancelScheduledPublish,
-  getDataRow,
   getDataTable,
   listDataAuthorOptions,
   saveDataRowDraft,
@@ -35,26 +36,31 @@ import {
   updateDataRowStatus,
   updateDataRowTable,
 } from '../../../repositories/data'
-import { publishDataRow, removeDataRowArtefact } from '../../../publish/publishRow'
+import { PublishDateStateError } from '../../../repositories/data/publish'
+import { publishDataRow, retractDataRowArtefacts, setDataRowPublishDate } from '../../../publish/publishRow'
 import { runPublishFlush } from '../../../publish/publishFlush'
 import { findUserById } from '../../../repositories/users'
-import { slugForTable } from '@core/data/cells'
+import { holdsSiteDocuments } from '@core/data/systemTableGuard'
+import { rowSlugError, settleRowSlug } from '@core/data/cells'
+import { requireStepUp, userHasCapability } from '../../../auth/authz'
+import { keepPageStructuralCells, keepSiteDocumentCells } from '../../../writePolicy/pageStructuralCells'
 import { badRequest, jsonResponse, readValidatedBody } from '../../../http'
 import { bumpPublishVersionSerialized } from '../../../publish/publishState'
 import type { CmsHandlerOptions } from '../shared'
 import { CMS_API_PREFIX, requestAuditContext } from '../shared'
 import { runRouteTable, type Route, type RouteParams } from '../routeTable'
 import {
+  PAGE_PUBLISH_DATE_ERROR,
+  parsePublishDate,
   RowAuthorBodySchema,
+  RowPublishBodySchema,
+  RowPublishedAtBodySchema,
   RowScheduleBodySchema,
   RowStatusBodySchema,
   RowTableBodySchema,
   RowUpsertBodySchema,
 } from './schemas'
 import {
-  canEditDataRow,
-  canPublishDataRow,
-  canReadDataRow,
   forbidden,
   requireDataAccess,
   requireDataAuthorManager,
@@ -62,16 +68,35 @@ import {
   requireDataPublisher,
   requireDataRowMover,
 } from './access'
+import {
+  canEditDataRow,
+  canPublishDataRow,
+  canReadDataRow,
+  canRestructureDataRow,
+  canRetractDataRow,
+  loadReadableTable,
+  mayRestructure,
+} from '../../../auth/dataAccess'
 import { handleRowPreview } from './preview'
+import { loadRowForAccess, rowNotFound } from './rowAccess'
+import { handleRowVersionRestore, handleRowVersionsList } from './rowVersions'
+import { isMainScope, type BranchScope } from '../../../branches/scope'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-const ROW_NOT_FOUND_BODY = { error: 'Data row not found' }
-
-function rowNotFound(): Response {
-  return jsonResponse(ROW_NOT_FOUND_BODY, { status: 404 })
+/**
+ * Publishing and scheduling exist on `main` only — a branch reaches the live
+ * site by being merged. The Content UI disables these actions on a branch
+ * with an inline reason; this is the server-side backstop.
+ */
+function branchOnlyResponse(scope: BranchScope): Response | null {
+  if (isMainScope(scope)) return null
+  return jsonResponse(
+    { error: 'Publishing is only available on main. Merge this branch first.' },
+    { status: 409 },
+  )
 }
 
 type DataRowAuditAction =
@@ -80,6 +105,7 @@ type DataRowAuditAction =
   | 'data.row.status'
   | 'data.row.move'
   | 'data.row.publish'
+  | 'data.row.publishedAt'
   | 'data.row.schedule'
   | 'data.row.schedule.cancel'
   | 'data.author.assign'
@@ -108,20 +134,16 @@ async function recordRowAuditEvent(
   })
 }
 
-/**
- * Load a row and run the caller's access check. Returns a Response on
- * 404 / forbidden so call sites can `if (row instanceof Response) return row`.
- */
-async function loadRowForAccess(
+/** Making part of the site public asks for step-up, as publishing the site does. */
+async function requireSiteDocumentStepUp(
+  req: Request,
   db: DbClient,
-  rowId: string,
+  scope: BranchScope,
   user: AuthUser,
-  check: (user: AuthUser, row: DataRow) => boolean,
-): Promise<DataRow | Response> {
-  const row = await getDataRow(db, rowId)
-  if (!row) return rowNotFound()
-  if (!check(user, row)) return forbidden()
-  return row
+  row: Pick<DataRow, 'tableId'>,
+): Promise<Response | null> {
+  const table = await getDataTable(db, scope, row.tableId)
+  return table && holdsSiteDocuments(table) ? requireStepUp(req, db, user) : null
 }
 
 // ---------------------------------------------------------------------------
@@ -141,11 +163,12 @@ async function handleRowItemGet(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const user = await requireDataAccess(req, db)
   if (user instanceof Response) return user
 
-  const row = await loadRowForAccess(db, params.id, user, canReadDataRow)
+  const row = await loadRowForAccess(db, scope, params.id, user, canReadDataRow)
   if (row instanceof Response) return row
   return jsonResponse({ row })
 }
@@ -154,32 +177,56 @@ async function handleRowItemPatch(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataEditor(req, db)
   if (user instanceof Response) return user
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canEditDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canEditDataRow)
   if (currentRow instanceof Response) return currentRow
 
   const body = await readValidatedBody(req, RowUpsertBodySchema)
   if (!body) return badRequest('Invalid row payload')
 
-  const table = await getDataTable(db, currentRow.tableId)
+  const table = await getDataTable(db, scope, currentRow.tableId)
   if (!table) return rowNotFound()
 
-  const rawCells = body.cells ?? currentRow.cells
+  const mayChangeStructure = userHasCapability(user, 'site.structure.edit')
+  const allowed = mayChangeStructure
+    ? { cells: body.cells ?? currentRow.cells }
+    : keepSiteDocumentCells(table, currentRow.cells, body.cells ?? currentRow.cells)
+  if ('refused' in allowed) {
+    return jsonResponse(
+      { error: `Changing "${allowed.refused}" of a ${table.singularLabel.toLowerCase()} requires permission to edit the site's structure` },
+      { status: 403 },
+    )
+  }
+  // A page's access rule and head settings stay as stored unless this user may change them.
+  const rawCells = keepPageStructuralCells(currentRow, allowed.cells, mayChangeStructure)
   // Run the `content.entry.cells` filter pipeline before persistence so
   // plugins can validate / normalize / auto-fill cells — the same shared
   // helper the plugin `cms.content.*` surface applies.
-  const cells = await applyContentEntryCellsFilter(rawCells, {
-    tableSlug: table.slug,
+  const filtered = await applyContentEntryCellsFilter(rawCells, {
+    scope,
+    table,
     entryId: rowId,
     actor: { kind: 'user', userId: user.id },
   })
-  const slug = slugForTable(table, cells)
+  // Checked again after the filters: a plugin filter is not a way around the rule either.
+  // The slug is normalised once and stored as that one value in both the
+  // `slug` column and the `slug` cell, so the row the admin shows is the row
+  // the router serves.
+  const { cells, slug } = settleRowSlug(
+    table,
+    keepPageStructuralCells(currentRow, filtered, mayChangeStructure),
+  )
+  // A save may not move a page to an address a page cannot have. A page
+  // created through the rows endpoint has no slug yet and stays editable.
+  const slugError = slug === currentRow.slug ? null : rowSlugError(table, slug)
+  if (slugError) return badRequest(slugError)
 
-  const row = await saveDataRowDraft(db, rowId, { cells, slug }, user.id)
+  const row = await saveDataRowDraft(db, scope, rowId, { cells, slug }, user.id)
   if (!row) return rowNotFound()
   // Changed cell ids: the patch's own keys plus any keys the filter added
   // or rewrote. Plugins watch this list to loop-guard their own writes;
@@ -187,7 +234,7 @@ async function handleRowItemPatch(
   const patchedIds = body.cells ? Object.keys(body.cells) : []
   const filterChangedIds = Object.keys(cells).filter((k) => cells[k] !== rawCells[k])
   const changedFieldIds = [...new Set([...patchedIds, ...filterChangedIds])]
-  await emitContentEntryUpdated(db, rowId, changedFieldIds, { kind: 'user', userId: user.id })
+  await emitContentEntryUpdated(db, scope, rowId, changedFieldIds, { kind: 'user', userId: user.id })
   await recordRowAuditEvent(db, user, req, 'data.row.update', row)
   return jsonResponse({ row })
 }
@@ -196,28 +243,31 @@ async function handleRowItemDelete(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
   options: CmsHandlerOptions,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataEditor(req, db)
   if (user instanceof Response) return user
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canEditDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canRestructureDataRow)
   if (currentRow instanceof Response) return currentRow
 
-  const row = await softDeleteDataRow(db, rowId, user.id)
+  const row = await softDeleteDataRow(db, scope, rowId, user.id)
   if (!row) return rowNotFound()
   // Prune the baked public artefact — a deleted row must stop being served
-  // by Layer A, which reads the disk slot with no DB awareness (ISS-039).
-  if (options.uploadsDir) {
-    await removeDataRowArtefact(db, options.uploadsDir, rowId, row.slug).catch((err) => {
+  // by Layer A, which reads the disk slot with no DB awareness (ISS-039) —
+  // along with the baked pages that list it through a loop over its table.
+  // Only main is served: a branch row never had an artefact or a cached route.
+  if (options.uploadsDir && isMainScope(scope)) {
+    await retractDataRowArtefacts(db, options.uploadsDir, row, { wasPublished: row.status === 'published' }).catch((err) => {
       console.error('[publish:row] failed to remove artefact for deleted row', rowId, err)
     })
   }
   // Layer B mirror of the artefact prune: a published row's route is
   // retracted, so the render cache must stop serving it.
-  if (row.status === 'published') await bumpPublishVersionSerialized()
-  await emitContentEntryDeleted(db, rowId, { kind: 'user', userId: user.id })
+  if (row.status === 'published' && isMainScope(scope)) await bumpPublishVersionSerialized()
+  await emitContentEntryDeleted(db, scope, rowId, { kind: 'user', userId: user.id })
   await recordRowAuditEvent(db, user, req, 'data.row.delete', row)
   return jsonResponse({ row })
 }
@@ -226,21 +276,83 @@ async function handleRowPublish(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
   options: CmsHandlerOptions,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataPublisher(req, db)
   if (user instanceof Response) return user
+  const offMain = branchOnlyResponse(scope)
+  if (offMain) return offMain
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canPublishDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canPublishDataRow)
   if (currentRow instanceof Response) return currentRow
+  const stepUp = await requireSiteDocumentStepUp(req, db, scope, user, currentRow)
+  if (stepUp) return stepUp
 
-  const result = await publishDataRow(db, rowId, user.id, options.uploadsDir)
-  await emitContentEntryUpdated(db, rowId, ['status'], { kind: 'user', userId: user.id })
+  // The body is optional: a bare POST publishes with the entry's own date.
+  let publishedAt: string | undefined
+  if (req.body) {
+    const body = await readValidatedBody(req, RowPublishBodySchema)
+    if (!body) return badRequest('Body must be { publishedAt?: ISO datetime }')
+    if (body.publishedAt !== undefined) {
+      if (currentRow.tableId === 'pages') return badRequest(PAGE_PUBLISH_DATE_ERROR)
+      const parsed = parsePublishDate(body.publishedAt)
+      if (!parsed.ok) return badRequest(parsed.error)
+      publishedAt = parsed.iso
+    }
+  }
+
+  const result = await publishDataRow(db, rowId, user.id, options.uploadsDir, publishedAt)
+  await emitContentEntryUpdated(db, scope, rowId, ['status'], { kind: 'user', userId: user.id })
   await recordRowAuditEvent(db, user, req, 'data.row.publish', result.row, {
     versionNumber: result.version.versionNumber,
+    ...(publishedAt ? { publishedAt } : {}),
   })
   return jsonResponse(result)
+}
+
+// Same RBAC as publishing: the publish date is part of what goes live.
+async function handleRowPublishedAt(
+  req: Request,
+  db: DbClient,
+  params: RouteParams,
+  scope: BranchScope,
+  options: CmsHandlerOptions,
+): Promise<Response> {
+  const rowId = params.id
+  const user = await requireDataPublisher(req, db)
+  if (user instanceof Response) return user
+  const offMain = branchOnlyResponse(scope)
+  if (offMain) return offMain
+
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canPublishDataRow)
+  if (currentRow instanceof Response) return currentRow
+  if (currentRow.tableId === 'pages') return badRequest(PAGE_PUBLISH_DATE_ERROR)
+
+  const body = await readValidatedBody(req, RowPublishedAtBodySchema)
+  if (!body) return badRequest('Body must be { at: ISO datetime | null }')
+  let publishedAt: string | null = null
+  if (body.at !== null) {
+    const parsed = parsePublishDate(body.at)
+    if (!parsed.ok) return badRequest(parsed.error)
+    publishedAt = parsed.iso
+  }
+
+  let row: DataRow | null
+  try {
+    row = await setDataRowPublishDate(db, rowId, publishedAt, user.id, options.uploadsDir)
+  } catch (err) {
+    if (err instanceof PublishDateStateError) return badRequest(err.message)
+    throw err
+  }
+  if (!row) return rowNotFound()
+  await emitContentEntryUpdated(db, scope, rowId, ['publishedAt'], { kind: 'user', userId: user.id })
+  await recordRowAuditEvent(db, user, req, 'data.row.publishedAt', row, {
+    publishedAt,
+    previousPublishedAt: currentRow.publishedAt,
+  })
+  return jsonResponse({ row })
 }
 
 // Same RBAC as the publish endpoint — scheduling a publish is conceptually
@@ -251,10 +363,13 @@ async function handleRowSchedulePost(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataPublisher(req, db)
   if (user instanceof Response) return user
+  const offMain = branchOnlyResponse(scope)
+  if (offMain) return offMain
 
   // Flush the collab relay before reading the row, exactly as `publishDataRow`
   // does. A page created or edited in the visual editor lives in the relay's
@@ -262,8 +377,10 @@ async function handleRowSchedulePost(
   // after creating it would otherwise 404 with "Data row not found".
   await runPublishFlush()
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canPublishDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canPublishDataRow)
   if (currentRow instanceof Response) return currentRow
+  const stepUp = await requireSiteDocumentStepUp(req, db, scope, user, currentRow)
+  if (stepUp) return stepUp
 
   const body = await readValidatedBody(req, RowScheduleBodySchema)
   if (!body) return badRequest('Body must be { at: ISO datetime }')
@@ -277,7 +394,7 @@ async function handleRowSchedulePost(
   }
   const whenIso = when.toISOString()
 
-  const row = await scheduleDataRowPublish(db, rowId, whenIso, user.id)
+  const row = await scheduleDataRowPublish(db, scope, rowId, whenIso, user.id)
   if (!row) return rowNotFound()
   await recordRowAuditEvent(db, user, req, 'data.row.schedule', row, {
     scheduledPublishAt: whenIso,
@@ -289,15 +406,16 @@ async function handleRowScheduleDelete(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataPublisher(req, db)
   if (user instanceof Response) return user
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canPublishDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canPublishDataRow)
   if (currentRow instanceof Response) return currentRow
 
-  const row = await cancelScheduledPublish(db, rowId, user.id)
+  const row = await cancelScheduledPublish(db, scope, rowId, user.id)
   if (!row) {
     // Either the row doesn't exist OR it wasn't scheduled. The repo
     // function gates on `status = 'scheduled'`, so a non-scheduled
@@ -312,6 +430,7 @@ async function handleRowStatus(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
   options: CmsHandlerOptions,
 ): Promise<Response> {
   const rowId = params.id
@@ -321,15 +440,17 @@ async function handleRowStatus(
   const body = await readValidatedBody(req, RowStatusBodySchema)
   if (!body) return badRequest('Status must be draft or unpublished')
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canEditDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canRetractDataRow)
   if (currentRow instanceof Response) return currentRow
 
-  const row = await updateDataRowStatus(db, rowId, body.status, user.id)
+  const row = await updateDataRowStatus(db, scope, rowId, body.status, user.id)
   if (!row) return rowNotFound()
   // draft and unpublished both leave public visibility — prune the baked
-  // artefact so Layer A stops serving the retracted content (ISS-039).
-  if (options.uploadsDir) {
-    await removeDataRowArtefact(db, options.uploadsDir, rowId, row.slug).catch((err) => {
+  // artefact so Layer A stops serving the retracted content (ISS-039), and
+  // the baked pages that listed the row while it was published.
+  // Only main has artefacts.
+  if (options.uploadsDir && isMainScope(scope)) {
+    await retractDataRowArtefacts(db, options.uploadsDir, row, { wasPublished: currentRow.status === 'published' }).catch((err) => {
       console.error('[publish:row] failed to remove artefact for retracted row', rowId, err)
     })
   }
@@ -341,6 +462,7 @@ async function handleRowAuthor(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
 ): Promise<Response> {
   const rowId = params.id
   const user = await requireDataAuthorManager(req, db)
@@ -352,10 +474,14 @@ async function handleRowAuthor(
   const author = await findUserById(db, body.authorUserId)
   if (!author || author.status !== 'active') return badRequest('Author must be an active user')
 
-  const currentRow = await getDataRow(db, rowId)
-  if (!currentRow) return rowNotFound()
+  // Reassignment is an edit of the row, so it rides the same table-family and
+  // ownership boundary as every other row write. Reading the row directly here
+  // let a content.edit.any persona without data.system.tables.read read and
+  // re-author system-table rows it could not open (GHSA-m425).
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canEditDataRow)
+  if (currentRow instanceof Response) return currentRow
 
-  const row = await updateDataRowAuthor(db, rowId, body.authorUserId, user.id)
+  const row = await updateDataRowAuthor(db, scope, rowId, body.authorUserId, user.id)
   if (!row) return rowNotFound()
 
   await createAuditEvent(db, {
@@ -376,6 +502,8 @@ async function handleRowTable(
   req: Request,
   db: DbClient,
   params: RouteParams,
+  scope: BranchScope,
+  options: CmsHandlerOptions,
 ): Promise<Response> {
   const rowId = params.id
   // Cross-collection move = structurally distinct from cell-level editing.
@@ -389,11 +517,49 @@ async function handleRowTable(
   const body = await readValidatedBody(req, RowTableBodySchema)
   if (!body || !body.tableId.trim()) return badRequest('Table is required')
 
-  const currentRow = await loadRowForAccess(db, rowId, user, canEditDataRow)
+  const currentRow = await loadRowForAccess(db, scope, rowId, user, canRestructureDataRow)
   if (currentRow instanceof Response) return currentRow
 
-  const result = await updateDataRowTable(db, rowId, body.tableId, user.id)
+  // The destination is a table the mover writes a row into, so it rides the
+  // same table-family boundary as the source row: without it a mover could
+  // place a row (published state included) in a table it cannot open.
+  const toTable = await loadReadableTable(db, scope, body.tableId, user)
+  if (!toTable) return jsonResponse({ error: 'Table not found' }, { status: 404 })
+  if (!mayRestructure(user, toTable)) return forbidden()
+
+  const fromTable = await getDataTable(db, scope, currentRow.tableId)
+  // A public row keeps its state when it moves: it goes offline here and is
+  // published there, under the address and the access rule of the new table.
+  const isPublic = currentRow.status === 'published' || currentRow.status === 'scheduled'
+  if (isPublic && currentRow.tableId !== toTable.id) {
+    const tables = fromTable ? [fromTable, toTable] : [toTable]
+    if (!tables.every((table) => canPublishDataRow(user, currentRow, table))) return forbidden()
+    if (tables.some(holdsSiteDocuments)) {
+      const stepUp = await requireStepUp(req, db, user)
+      if (stepUp) return stepUp
+    }
+  }
+  const result = await updateDataRowTable(db, scope, rowId, body.tableId, user.id)
   if (result.ok) {
+    // The entry now lives at its new table's address. Its baked page at the
+    // old one, and the baked pages that list either table, are stale: Layer A
+    // reads the disk slot with no DB awareness. A published entry stays
+    // published and is rendered live at the new address until the next
+    // publish bakes it there.
+    if (options.uploadsDir && isMainScope(scope) && result.row.tableId !== currentRow.tableId) {
+      const wasPublished = currentRow.status === 'published'
+      const retractions = [
+        // Where it was: its own page under the old route base, and that table's listings.
+        { row: currentRow, options: { wasPublished, ...(fromTable ? { bakedUnderRouteBase: fromTable.routeBase } : {}) } },
+        // Where it is now: the new table's listings.
+        { row: result.row, options: { wasPublished } },
+      ]
+      for (const { row, options: retract } of retractions) {
+        await retractDataRowArtefacts(db, options.uploadsDir, row, retract).catch((err) => {
+          console.error('[publish:row] failed to remove artefact for moved row', rowId, err)
+        })
+      }
+    }
     await recordRowAuditEvent(db, user, req, 'data.row.move', result.row)
     return jsonResponse({ row: result.row })
   }
@@ -420,15 +586,23 @@ async function handleRowTable(
 // original dispatcher and read top-down.
 const ROW_ITEM = `${CMS_API_PREFIX}/data/rows/(?<id>[^/]+)`
 
-const DATA_ROW_ROUTES: readonly Route<[CmsHandlerOptions]>[] = [
+export const DATA_ROW_ROUTES: readonly Route<[BranchScope, CmsHandlerOptions]>[] = [
+  { method: 'GET', pattern: new RegExp(`^${ROW_ITEM}/attachments(?:/(?<attachmentId>[^/]+))?$`), handler: handleRowAttachments },
   { method: 'GET', pattern: `${CMS_API_PREFIX}/data/authors`, handler: handleListAuthors },
   { method: 'POST', pattern: new RegExp(`^${ROW_ITEM}/publish$`), handler: handleRowPublish },
+  { method: 'PATCH', pattern: new RegExp(`^${ROW_ITEM}/published-at$`), handler: handleRowPublishedAt },
   { method: 'POST', pattern: new RegExp(`^${ROW_ITEM}/schedule$`), handler: handleRowSchedulePost },
   { method: 'DELETE', pattern: new RegExp(`^${ROW_ITEM}/schedule$`), handler: handleRowScheduleDelete },
   { method: 'PATCH', pattern: new RegExp(`^${ROW_ITEM}/status$`), handler: handleRowStatus },
   { method: 'PATCH', pattern: new RegExp(`^${ROW_ITEM}/author$`), handler: handleRowAuthor },
   { method: 'PATCH', pattern: new RegExp(`^${ROW_ITEM}/table$`), handler: handleRowTable },
   { method: 'POST', pattern: new RegExp(`^${ROW_ITEM}/preview$`), handler: handleRowPreview },
+  { method: 'GET', pattern: new RegExp(`^${ROW_ITEM}/versions$`), handler: handleRowVersionsList },
+  {
+    method: 'POST',
+    pattern: new RegExp(`^${ROW_ITEM}/versions/(?<versionId>[^/]+)/restore$`),
+    handler: handleRowVersionRestore,
+  },
   { method: 'GET', pattern: new RegExp(`^${ROW_ITEM}$`), handler: handleRowItemGet },
   { method: 'PATCH', pattern: new RegExp(`^${ROW_ITEM}$`), handler: handleRowItemPatch },
   { method: 'DELETE', pattern: new RegExp(`^${ROW_ITEM}$`), handler: handleRowItemDelete },
@@ -437,7 +611,8 @@ const DATA_ROW_ROUTES: readonly Route<[CmsHandlerOptions]>[] = [
 export async function handleDataRowRoutes(
   req: Request,
   db: DbClient,
+  scope: BranchScope,
   options: CmsHandlerOptions = {},
 ): Promise<Response | null> {
-  return runRouteTable(req, db, DATA_ROW_ROUTES, options)
+  return runRouteTable(req, db, DATA_ROW_ROUTES, scope, options)
 }

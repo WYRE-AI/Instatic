@@ -13,21 +13,26 @@
  * Achromatic palette (Constraint #376). CSS Modules only (Constraint #402).
  */
 
+import { Alert } from '@ui/components/Alert'
 import { useAsyncResource } from '@admin/lib/useAsyncResource'
 import { useEditorStore } from '@site/store/store'
-import { loopSourceRegistry } from '@core/loops/registry'
-import { ENTRY_FIELD_FILTER_KEY, ENTRY_FIELD_SOURCE_ID } from '@core/loops'
-import type { LoopEntitySource } from '@core/loops/types'
-import type { DataTableListItem } from '@core/data/schemas'
-import type { PropertyControl, PropertySchema } from '@core/module-engine'
-import { listCmsDataTables } from '@core/persistence/cmsData'
-import { getAncestors, type Page } from '@core/page-tree'
-import { PropertyControlRenderer } from '@site/property-controls/PropertyControlRenderer'
+import { loopSourceLabel, useLoopSourceMissing, useLoopSources } from '@site/hooks/useLoopSources'
+import { ENTRY_FIELD_FILTER_KEY, ENTRY_FIELD_SOURCE_ID, resolveLoopDirection } from '@core/loops'
 import {
-  CUSTOM_HTML_TAG_VALUE,
-  customHtmlTagControl,
-  htmlTagControl,
-} from '@modules/base/utils/htmlTag'
+  CELL_ORDER_PREFIX,
+  isCellComparableField,
+  parseCellOrder,
+  withoutCellFilter,
+} from '@core/loops/cellFilter'
+import type { LoopEntitySource } from '@core/loops/types'
+import type { DataRow, DataTableListItem } from '@core/data/schemas'
+import type { PropertyControl, PropertySchema } from '@core/module-engine'
+import { listCmsDataRows, listCmsDataTables } from '@core/persistence/cmsData'
+import type { Page } from '@core/page-tree'
+import { PropertyControlRenderer } from '@site/property-controls/PropertyControlRenderer'
+import { entryCollectionFieldOptions } from './loopEntryFieldOptions'
+import { CUSTOM_HTML_TAG_VALUE } from '@core/htmlAttributes'
+import { customHtmlTagControl, htmlTagControl } from '@modules/base/utils/htmlTag'
 
 interface LoopPropertiesViewProps {
   nodeId: string
@@ -38,9 +43,11 @@ interface LoopPropertiesViewProps {
 export function LoopPropertiesView({ nodeId, props, activePage }: LoopPropertiesViewProps) {
   const updateNodeProps = useEditorStore((s) => s.updateNodeProps)
 
-  const sources = loopSourceRegistry.list()
+  const sources = useLoopSources()
   const sourceId = typeof props.sourceId === 'string' ? props.sourceId : ''
   const source: LoopEntitySource | undefined = sources.find((s) => s.id === sourceId)
+  // A source id nobody provides: the plugin behind it is disabled or removed.
+  const sourceUnavailable = useLoopSourceMissing(sourceId)
 
   const filters =
     props.filters && typeof props.filters === 'object' && !Array.isArray(props.filters)
@@ -59,13 +66,41 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
     [sourceId],
   )
 
+  // A relation cell stores the referenced row's ID, so a free-text value box
+  // would ask the author to type an opaque string the editor never shows them
+  // and they have no way to look up. When the chosen field is a relation, load
+  // the referenced table's rows so the value can be picked by name instead.
+  // Every other field type keeps the text box.
+  const relationTargetTableId = (() => {
+    if (sourceId !== 'data.rows' || typeof filters.cellField !== 'string') return null
+    const table = tables?.find((t) => t.id === filters.tableId)
+    const field = table?.fields.find((f) => f.id === filters.cellField)
+    return field?.type === 'relation' ? field.targetTableId : null
+  })()
+
+  const { data: relationRows } = useAsyncResource<DataRow[] | null>(
+    () => (
+      relationTargetTableId
+        ? listCmsDataRows(relationTargetTableId).catch(() => [])
+        : Promise.resolve(null)
+    ),
+    [relationTargetTableId],
+  )
+
   // Build the per-source filter schema with dynamic options patched in.
   function buildFilterSchema(): PropertySchema {
     if (!source) return {}
     if (source.id === 'data.rows' && tables) {
       const tableField = source.filterSchema.tableId
       if (tableField && tableField.type === 'select') {
-        return {
+        const selectedTable = tables.find((t) => t.id === filters.tableId)
+        const comparableFields = (selectedTable?.fields ?? []).filter(isCellComparableField)
+        const cellFieldControl = source.filterSchema.cellField
+        const operator = typeof filters.cellOperator === 'string' ? filters.cellOperator : 'is'
+        // The value box is meaningless for the checkbox / emptiness operators,
+        // and a stale value in it would read as a live condition.
+        const valuelessOperator = ['isTrue', 'isFalse', 'isSet', 'isEmpty'].includes(operator)
+        const schema: PropertySchema = {
           ...source.filterSchema,
           tableId: {
             ...tableField,
@@ -75,6 +110,37 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
             ],
           },
         }
+        if (cellFieldControl?.type === 'select') {
+          schema.cellField = {
+            ...cellFieldControl,
+            options: [
+              { label: '— No filter —', value: '' },
+              ...comparableFields.map((f) => ({ label: f.label || f.id, value: f.id })),
+            ],
+          }
+        }
+        // Condition + value only matter once a field is picked.
+        if (!filters.cellField) {
+          delete schema.cellOperator
+          delete schema.cellValue
+        } else if (valuelessOperator) {
+          delete schema.cellValue
+        } else if (relationRows) {
+          // Rows are labelled by their `name` cell, falling back to the slug —
+          // the same identity the Data workspace shows in its own row list.
+          schema.cellValue = {
+            type: 'select',
+            label: 'Value',
+            options: [
+              { label: '— Choose a row —', value: '' },
+              ...relationRows.map((row) => ({
+                label: typeof row.cells.name === 'string' && row.cells.name ? row.cells.name : row.slug,
+                value: row.id,
+              })),
+            ],
+          }
+        }
+        return schema
       }
     }
     if (source.id === ENTRY_FIELD_SOURCE_ID && tables) {
@@ -96,31 +162,67 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
   }
   const filterSchema = buildFilterSchema()
 
-  // Order options reactive to source change.
+  // Order options reactive to source change. For data rows the selected
+  // table's own fields are offered too (`cell:<id>`), so a list can sort by a
+  // real date or title instead of only by the row's SQL columns. The `Field:`
+  // prefix separates them from the row's built-in columns above, which can
+  // carry the same names. Only fields a cell condition can address are
+  // offered — sorting by a repeater or a multi-value relation compares JSON
+  // array text, which orders nothing an author would recognise.
   const orderOptions: PropertyControl = {
     type: 'select',
     label: 'Order by',
-    options:
-      source?.orderByOptions.map((o) => ({ label: o.label, value: o.id })) ?? [
-        { label: 'Default', value: '' },
-      ],
+    options: source
+      ? [
+        ...source.orderByOptions.map((o) => ({ label: o.label, value: o.id })),
+        ...(source.id === 'data.rows'
+          ? (tables?.find((t) => t.id === filters.tableId)?.fields ?? [])
+            .filter(isCellComparableField)
+            .map((f) => ({ label: `Field: ${f.label || f.id}`, value: `${CELL_ORDER_PREFIX}${f.id}` }))
+          : []),
+      ]
+      : [{ label: 'Default', value: '' }],
   }
+
+  // Built-in date columns (`publishedAt`, `createdAt`, `connectedAt`, ...)
+  // end in `At`; for those the direction reads better as oldest / newest.
+  const effectiveOrderBy = (typeof props.orderBy === 'string' && props.orderBy) || source?.orderByOptions[0]?.id || ''
+  const sortsByDate = /At$/.test(effectiveOrderBy)
 
   function handleSourceChange(_key: string, value: unknown) {
     const nextId = typeof value === 'string' ? value : ''
-    const next = loopSourceRegistry.get(nextId)
+    const next = sources.find((s) => s.id === nextId)
     // Reset filters and orderBy when changing source — keys don't transfer.
     updateNodeProps(nodeId, {
       sourceId: nextId,
       filters: {},
       orderBy: next?.orderByOptions[0]?.id ?? '',
-      direction: next?.kind === 'contextual' ? 'asc' : 'desc',
+      // Cleared, not reset: the loop follows the new source's default order.
+      direction: undefined,
       pagination: next?.kind === 'contextual' ? 'none' : props.pagination,
     })
   }
 
   function handleFilterChange(key: string, value: unknown) {
     const nextFilters = { ...filters, [key]: value }
+
+    // Pointing the loop at a different table invalidates any cell filter or
+    // cell sort: those field ids name columns the new table does not have. A
+    // stale one silently empties the list while the pickers — which fall back
+    // to their first option when the stored value is not among them — read as
+    // "No filter" and the default order. Clear both instead of leaving the
+    // panel disagreeing with the query.
+    if (key === 'tableId' && value !== filters.tableId) {
+      const orderBy = typeof props.orderBy === 'string' ? props.orderBy : ''
+      updateNodeProps(nodeId, {
+        filters: withoutCellFilter(nextFilters),
+        ...(parseCellOrder(orderBy)
+          ? { orderBy: source?.orderByOptions[0]?.id ?? '' }
+          : {}),
+      })
+      return
+    }
+
     updateNodeProps(nodeId, { filters: nextFilters })
   }
 
@@ -155,12 +257,21 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
           label: 'Source',
           options: [
             { label: '— Pick a source —', value: '' },
-            ...sources.map((s) => ({ label: s.label, value: s.id })),
+            // Kept as its own option so the picker shows what the loop is
+            // set to instead of falling back to its first entry.
+            ...(sourceUnavailable ? [{ label: `${sourceId} (unavailable)`, value: sourceId }] : []),
+            ...sources.map((s) => ({ label: loopSourceLabel(s), value: s.id })),
           ],
         }}
         value={sourceId}
         onChange={handleSourceChange}
       />
+      {sourceUnavailable ? (
+        <Alert tone="warning" role="status">
+          No source named “{sourceId}” is available, so this loop publishes nothing. The plugin
+          that provides it may be disabled or removed. Enable it again, or pick another source.
+        </Alert>
+      ) : null}
 
       {source
         ? Object.entries(filterSchema).map(([key, control]) => (
@@ -194,16 +305,17 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
                     { label: 'Original order', value: 'asc' },
                     { label: 'Reverse order', value: 'desc' },
                   ]
-                : [
-                    { label: 'Descending (newest first)', value: 'desc' },
-                    { label: 'Ascending (oldest first)', value: 'asc' },
-                  ],
+                : sortsByDate
+                  ? [
+                      { label: 'Ascending (oldest first)', value: 'asc' },
+                      { label: 'Descending (newest first)', value: 'desc' },
+                    ]
+                  : [
+                      { label: 'Ascending', value: 'asc' },
+                      { label: 'Descending', value: 'desc' },
+                    ],
             }}
-            value={
-              typeof props.direction === 'string'
-                ? props.direction
-                : source.kind === 'contextual' ? 'asc' : 'desc'
-            }
+            value={resolveLoopDirection(props.direction, source)}
             onChange={handleScalarChange}
           />
           <PropertyControlRenderer
@@ -247,49 +359,4 @@ export function LoopPropertiesView({ nodeId, props, activePage }: LoopProperties
       ) : null}
     </>
   )
-}
-
-function entryCollectionFieldOptions(
-  activePage: Page | null,
-  nodeId: string,
-  tables: DataTableListItem[],
-): Array<{ label: string; value: string }> {
-  if (!activePage) return []
-
-  const enclosingDataRowsLoop = [...getAncestors(activePage, nodeId)]
-    .reverse()
-    .find((node) => node.moduleId === 'base.loop' && node.props.sourceId === 'data.rows')
-  const filters = enclosingDataRowsLoop?.props.filters
-  const enclosingTableId =
-    filters && typeof filters === 'object' && !Array.isArray(filters)
-      ? (filters as Record<string, unknown>).tableId
-      : null
-
-  let contextTables: DataTableListItem[]
-  if (typeof enclosingTableId === 'string' && enclosingTableId) {
-    contextTables = tables.filter((table) => table.id === enclosingTableId)
-  } else if (activePage.template?.target.kind === 'postTypes') {
-    const slugs = new Set(activePage.template.target.tableSlugs)
-    contextTables = tables.filter((table) => slugs.has(table.slug))
-  } else {
-    contextTables = []
-  }
-
-  const showTableName = contextTables.length > 1
-  const seen = new Set<string>()
-  const options: Array<{ label: string; value: string }> = []
-  for (const table of contextTables) {
-    for (const field of table.fields) {
-      const isCollection =
-        field.type === 'multiSelect' ||
-        ((field.type === 'media' || field.type === 'relation') && field.allowMultiple === true)
-      if (!isCollection || seen.has(field.id)) continue
-      seen.add(field.id)
-      options.push({
-        label: showTableName ? `${table.name} → ${field.label}` : field.label,
-        value: field.id,
-      })
-    }
-  }
-  return options
 }

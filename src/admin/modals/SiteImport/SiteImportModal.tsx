@@ -26,14 +26,17 @@
 // modules itself rather than rely on the site editor's chunk having loaded.
 // This rides the modal's own lazy chunk; it adds nothing to the shell bundle.
 import '@modules/base'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { nanoid } from 'nanoid'
+import { isAbortError } from '@core/http'
 import { Dialog } from '@ui/components/Dialog'
 import { pushToast } from '@ui/components/Toast'
 import {
   ingestInput,
   buildImportPlan,
   commitImportPlan,
+  detectPluginPackage,
+  withPageSlugs,
   type FileMap,
   type ImportPlan,
   type ImportResult,
@@ -41,15 +44,28 @@ import {
   type StylesheetImportMode,
 } from '@core/siteImport'
 import { useAdminUi } from '@admin/state/adminUi'
+import { useAdminNavigate } from '@admin/lib/useAdminNavigate'
+import { useCurrentAdminUser } from '@admin/sessionContext'
+import { canAccessWorkspace, canInstallPlugins, workspacePath } from '@admin/access'
 import { useEditorStore } from '@site/store/store'
-import { DropStep } from './steps/DropStep'
+import { DropStep, type DroppedPluginPackage } from './steps/DropStep'
 import { AnalyzeStep } from './steps/AnalyzeStep'
 import { CmsBundleAnalyzeStep } from './steps/CmsBundleAnalyzeStep'
 import { CmsBundleConflictsStep } from './steps/CmsBundleConflictsStep'
 import { ConflictsStep } from './steps/ConflictsStep'
 import { ImportStep } from './steps/ImportStep'
 import { SiteImportFooter } from './SiteImportFooter'
-import { makeInitialRunProgress, type RunProgress } from './shared/importProgress'
+import {
+  describeStaticImportResult,
+  importNeedsAttention,
+  makeCmsRunDoneProgress,
+  makeCmsRunProgress,
+  makeInitialRunProgress,
+  makeStaticRunDoneProgress,
+  makeStaticRunProgress,
+  type CmsRunTotals,
+  type RunProgress,
+} from './shared/importProgress'
 import { createSiteImportAdapter } from './shared/createSiteImportAdapter'
 import { describeCmsBundleLoadError, useCmsBundleImport } from './shared/useCmsBundleImport'
 import {
@@ -62,14 +78,18 @@ import {
 } from './shared/cmsBundleFlow'
 import {
   type ImportSelection,
-  tokenConflictKey,
-  crossSheetConflictKey,
+  type ConflictResolutionMaps,
+  defaultConflictResolutions,
+  emptyConflictResolutionMaps,
+  classRenameProblems,
+  siteClassNameSet,
   makeDefaultSelection,
   filterPlanBySelection,
   buildResolvedPlan,
   describeIngestError,
   ensureCurrentSiteForStaticImport,
   saveImportedDraftSite,
+  withMediaAlreadyInLibrary,
 } from './shared/importPlanning'
 import styles from './SiteImportModal.module.css'
 import { getErrorMessage } from '@core/utils/errorMessage'
@@ -95,10 +115,8 @@ interface SiteImportModalProps {
 // ---------------------------------------------------------------------------
 
 export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalProps = {}) {
-  const closeAdminSiteImportModal = useAdminUi((s) => s.closeSiteImport)
-  function closeModal() {
-    closeAdminSiteImportModal()
-  }
+  const navigate = useAdminNavigate()
+  const closeModal = useAdminUi((s) => s.closeSiteImport)
 
   const {
     cmsBundleState,
@@ -120,40 +138,81 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
   const [fileMap, setFileMap] = useState<FileMap | null>(null)
   const [plan, setPlan] = useState<ImportPlan | null>(null)
   const [selection, setSelection] = useState<ImportSelection | null>(null)
-  const [pageResolutions, setPageResolutions] = useState<Map<string, ConflictResolution>>(new Map())
-  const [ruleResolutions, setRuleResolutions] = useState<Map<string, ConflictResolution>>(new Map())
-  const [tokenResolutions, setTokenResolutions] = useState<Map<string, ConflictResolution>>(new Map())
-  const [crossSheetResolutions, setCrossSheetResolutions] = useState<Map<string, ConflictResolution>>(new Map())
+  // The user's choice per static-import conflict, one map per category.
+  const [resolutions, setResolutions] = useState<ConflictResolutionMaps>(emptyConflictResolutionMaps)
+  const [siteClassNames, setSiteClassNames] = useState<ReadonlySet<string>>(new Set())
   const [cmsRowResolutions, setCmsRowResolutions] = useState<Map<string, ConflictResolution>>(new Map())
-  const [stylesheetModes, setStylesheetModes] = useState<Record<string, StylesheetImportMode>>({})
+  // Per-sheet import modes. Only plan builds read them, and a build must use
+  // the latest modes whenever it starts, so they live in a ref, not state.
+  const stylesheetModesRef = useRef<Record<string, StylesheetImportMode>>({})
   const [pageSlugOverrides, setPageSlugOverrides] = useState<Map<string, string>>(new Map())
   const [runProgress, setRunProgress] = useState<RunProgress>(makeInitialRunProgress)
   const [result, setResult] = useState<ImportResult | null>(null)
   const [cmsResult, setCmsResult] = useState<CmsImportResult | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [pluginPackage, setPluginPackage] = useState<DroppedPluginPackage | null>(null)
   const [busy, setBusy] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
+  // Cancellation handle for the active static run. Aborting stops queued and
+  // in-flight uploads and prevents the store commit and draft save.
+  const runAbortRef = useRef<AbortController | null>(null)
+  // The plan build in flight. Files dropped onto Review rebuild the plan while
+  // an earlier build may still wait on its media lookup; only the latest one
+  // may land, so a newer build aborts the older one.
+  const planBuildRef = useRef<AbortController | null>(null)
+  // The file map the newest plan build is for. `fileMap` state only changes
+  // once a build lands, so files dropped while a build runs merge into this.
+  const latestFileMapRef = useRef<FileMap | null>(null)
+  // The file map of the plan on screen, for when a newer build fails.
+  const shownFileMapRef = useRef<FileMap | null>(null)
 
   const siteName = useEditorStore((s) => s.site?.name) ?? 'this site'
+  const currentUser = useCurrentAdminUser()
+  const canInstallPluginPackage =
+    canAccessWorkspace(currentUser, 'plugins') && canInstallPlugins(currentUser)
+
+  // A plugin package is not a site: stop at the Drop step and point at the
+  // Plugins page instead of importing its frontend files as loose assets.
+  function stopAtPluginPackage(map: FileMap, fileName: string | null): boolean {
+    const detected = detectPluginPackage(map)
+    if (!detected) return false
+    setPluginPackage({ fileName, name: detected.name })
+    setBusy(false)
+    return true
+  }
+
+  function handleOpenPlugins() {
+    navigate(workspacePath('plugins'))
+    closeModal()
+  }
 
   // ── Ingest + plan-build (triggered from DropStep callbacks) ───────────────
+
+  function reviewCmsBundle() {
+    planBuildRef.current?.abort()
+    latestFileMapRef.current = null
+    shownFileMapRef.current = null
+    setFileMap(null)
+    setPlan(null)
+    setSelection(null)
+    setCmsRowResolutions(new Map())
+    setCmsResult(null)
+    setBusy(false)
+    setStep('analyze')
+  }
 
   async function handleFilesReady(files: File[]) {
     setBusy(true)
     setErrorMsg(null)
+    setPluginPackage(null)
     try {
       if (files.length === 1 && await loadCmsBundleFile(files[0])) {
-        setFileMap(null)
-        setPlan(null)
-        setSelection(null)
-        setCmsRowResolutions(new Map())
-        setCmsResult(null)
-        setBusy(false)
-        setStep('analyze')
+        reviewCmsBundle()
         return
       }
 
       const map = await ingestInput(files)
+      if (stopAtPluginPackage(map, null)) return
       await finalizePlan(map)
     } catch (err) {
       console.error('[SiteImportModal] ingest failed:', err)
@@ -166,20 +225,16 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
   async function handleZipReady(file: File) {
     setBusy(true)
     setErrorMsg(null)
+    setPluginPackage(null)
     try {
       if (await loadCmsBundleArchiveFile(file)) {
-        setFileMap(null)
-        setPlan(null)
-        setSelection(null)
-        setCmsRowResolutions(new Map())
-        setCmsResult(null)
-        setBusy(false)
-        setStep('analyze')
+        reviewCmsBundle()
         return
       }
 
       const zipBytes = new Uint8Array(await file.arrayBuffer())
       const map = await ingestInput({ zipBytes })
+      if (stopAtPluginPackage(map, file.name)) return
       await finalizePlan(map)
     } catch (err) {
       console.error('[SiteImportModal] ingest failed:', err)
@@ -201,9 +256,11 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
     setBusy(true)
     try {
       const added = await ingestInput(files)
+      // Read after the await: another drop may have started a newer build.
+      const base = latestFileMapRef.current ?? shownFileMapRef.current ?? fileMap
       const merged: FileMap = {
-        ...fileMap,
-        files: { ...fileMap.files, ...added.files },
+        ...base,
+        files: { ...base.files, ...added.files },
       }
       await finalizePlan(merged)
     } catch (err) {
@@ -213,28 +270,35 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
     }
   }
 
-  async function finalizePlan(map: FileMap, modes: Record<string, StylesheetImportMode> = stylesheetModes) {
-    const currentSite = await ensureCurrentSiteForStaticImport()
-    const importPlan = buildImportPlan({
-      fileMap: map,
-      currentSite,
-      options: { mediaTolerance: 10, stylesheetModes: modes },
-    })
+  async function finalizePlan(map: FileMap) {
+    planBuildRef.current?.abort()
+    latestFileMapRef.current = map
+    const build = new AbortController()
+    planBuildRef.current = build
+    let importPlan: ImportPlan
+    try {
+      const currentSite = await ensureCurrentSiteForStaticImport()
+      if (build.signal.aborted) return
+      importPlan = await withMediaAlreadyInLibrary(buildImportPlan({
+        fileMap: map,
+        currentSite,
+        options: { mediaTolerance: 10, stylesheetModes: stylesheetModesRef.current },
+      }), build.signal)
+      if (!build.signal.aborted) setSiteClassNames(siteClassNameSet(currentSite))
+    } catch (err) {
+      // A failed build must not leave its files as the base for the next drop.
+      if (build.signal.aborted) return
+      latestFileMapRef.current = shownFileMapRef.current
+      planBuildRef.current = null
+      throw err
+    }
+    if (build.signal.aborted) return
+    planBuildRef.current = null
+    shownFileMapRef.current = map
     setFileMap(map)
     setPlan(importPlan)
     setSelection(makeDefaultSelection(importPlan))
-    setPageResolutions(
-      new Map(importPlan.conflicts.pages.map((c) => [c.source, c.defaultResolution])),
-    )
-    setRuleResolutions(
-      new Map(importPlan.conflicts.rules.map((c) => [c.desiredName, c.defaultResolution])),
-    )
-    setTokenResolutions(
-      new Map(importPlan.conflicts.tokens.map((c) => [tokenConflictKey(c), c.defaultResolution])),
-    )
-    setCrossSheetResolutions(
-      new Map(importPlan.conflicts.crossSheetClasses.map((c) => [crossSheetConflictKey(c), c.defaultResolution])),
-    )
+    setResolutions(defaultConflictResolutions(importPlan))
     setPageSlugOverrides(new Map())
     setBusy(false)
     setStep('analyze')
@@ -244,40 +308,50 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
   // synchronous and pure, so flipping a sheet between "editable rules" and
   // "keep as stylesheet" instantly refreshes rules, conflicts, and selection.
   function handleStylesheetModeChange(path: string, mode: StylesheetImportMode) {
-    if (!fileMap) return
-    const modes = { ...stylesheetModes, [path]: mode }
-    setStylesheetModes(modes)
+    const map = latestFileMapRef.current ?? fileMap
+    if (!map) return
+    stylesheetModesRef.current = { ...stylesheetModesRef.current, [path]: mode }
     setBusy(true)
-    void finalizePlan(fileMap, modes)
+    finalizePlan(map).catch((err: unknown) => {
+      console.error('[SiteImportModal] stylesheet mode change failed:', err)
+      setBusy(false)
+      pushToast({ kind: 'error', title: 'Could not re-analyse the import', body: getErrorMessage(err, 'Unknown import error') })
+    })
   }
 
   // ── Step navigation ───────────────────────────────────────────────────────
 
   function handleAnalyzeNext() {
-    if (!plan || !selection) return
+    // The plan was built against this site (`finalizePlan` loaded it).
+    const currentSite = useEditorStore.getState().site
+    if (!plan || !selection || !currentSite) return
 
-    // Apply user slug overrides to the plan's pages
-    const planWithSlugs: ImportPlan = {
-      ...plan,
-      pages: plan.pages.map((p) => ({
-        ...p,
-        slug: pageSlugOverrides.get(p.source) ?? p.slug,
-      })),
-    }
-
-    const filtered = filterPlanBySelection(planWithSlugs, selection)
+    // Page conflicts are checked again against the final slugs: the selected
+    // pages only, with the slugs typed in the Review step.
+    const filtered = withPageSlugs(filterPlanBySelection(plan, selection), currentSite, pageSlugOverrides)
+    // A page whose conflict is unchanged keeps the choice already made for it.
+    const nextPageResolutions = new Map(
+      filtered.conflicts.pages.map((c) => {
+        const previous = plan.conflicts.pages.find((p) => p.source === c.source && p.desiredSlug === c.desiredSlug)
+        const chosen = previous ? resolutions.pages.get(c.source) : undefined
+        return [c.source, chosen ?? c.defaultResolution]
+      }),
+    )
+    const nextResolutions = { ...resolutions, pages: nextPageResolutions }
+    setResolutions(nextResolutions)
     const hasConflicts =
       filtered.conflicts.pages.length > 0 ||
       filtered.conflicts.rules.length > 0 ||
       filtered.conflicts.tokens.length > 0 ||
-      filtered.conflicts.crossSheetClasses.length > 0
+      filtered.conflicts.crossSheetClasses.length > 0 ||
+      filtered.conflicts.files.length > 0 ||
+      filtered.conflicts.media.length > 0
 
+    setPlan(filtered)
     if (hasConflicts) {
-      setPlan(filtered)
       setStep('conflicts')
     } else {
-      setPlan(filtered)
-      void kickOffRun(filtered, pageResolutions, ruleResolutions, tokenResolutions)
+      void kickOffRun(filtered, nextResolutions)
     }
   }
 
@@ -312,7 +386,7 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
       return
     }
     if (!plan) return
-    void kickOffRun(plan, pageResolutions, ruleResolutions, tokenResolutions)
+    void kickOffRun(plan, resolutions)
   }
 
   function handleCmsChooseDifferentFile() {
@@ -332,39 +406,16 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
 
   // ── Run ───────────────────────────────────────────────────────────────────
 
-  async function kickOffRun(
-    planToRun: ImportPlan,
-    pageResMap: Map<string, ConflictResolution>,
-    ruleResMap: Map<string, ConflictResolution>,
-    tokenResMap: Map<string, ConflictResolution>,
-  ) {
-    const resolvedPlan = buildResolvedPlan(planToRun, pageResMap, ruleResMap, tokenResMap, crossSheetResolutions)
+  async function kickOffRun(planToRun: ImportPlan, resolutionMaps: ConflictResolutionMaps) {
+    const resolvedPlan = buildResolvedPlan(planToRun, resolutionMaps)
 
-    // Totals come from the plan being committed. Media is the only genuinely
-    // incremental phase (per-asset uploads); everything else lands in one atomic
-    // commit, so those rows flip pending → done together once it completes.
-    const initial = makeInitialRunProgress()
-    initial.phase = 'uploading'
-    initial.categories = {
-      pages: { done: 0, total: resolvedPlan.pages.length },
-      // Kept stylesheet files count alongside converted rules — one "styles" row.
-      styles: { done: 0, total: resolvedPlan.styleRules.length + resolvedPlan.stylesheets.length },
-      media: { done: 0, total: resolvedPlan.assets.length },
-      colors: { done: 0, total: resolvedPlan.colors.length },
-      fonts: {
-        done: 0,
-        total: resolvedPlan.fonts.length + resolvedPlan.googleFonts.length + resolvedPlan.fontTokens.length,
-      },
-      scripts: { done: 0, total: resolvedPlan.scripts.length },
-      site: { done: 0, total: 0 },
-      rows: { done: 0, total: 0 },
-      mediaFolders: { done: 0, total: 0 },
-      redirects: { done: 0, total: 0 },
-    }
     setLogOpen(false)
     setResult(null)
-    setRunProgress(initial)
+    setRunProgress(makeStaticRunProgress(resolvedPlan))
     setStep('run')
+
+    const abortController = new AbortController()
+    runAbortRef.current = abortController
 
     const adapter = createSiteImportAdapter({
       sessionId: nanoid(),
@@ -394,81 +445,60 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
     })
 
     try {
-      const importResult = await commitImportPlan(resolvedPlan, adapter)
+      const importResult = await commitImportPlan(resolvedPlan, adapter, {
+        signal: abortController.signal,
+      })
       setRunProgress((prev) => ({
         ...prev,
         phase: 'applying',
         currentItem: 'Saving imported draft…',
       }))
       await saveImportedDraftSite()
-      // Reconcile every category to what was actually committed — skipped pages
-      // or rules (conflict resolutions) leave fewer than the planned totals.
-      setRunProgress((prev) => ({
-        ...prev,
-        phase: 'done',
-        currentItem: '',
-        categories: {
-          pages: { done: importResult.pages.length, total: importResult.pages.length },
-          styles: {
-            done: importResult.styleRules.length + importResult.stylesheets.length,
-            total: importResult.styleRules.length + importResult.stylesheets.length,
-          },
-          media: { done: importResult.assets.length, total: importResult.assets.length },
-          colors: { done: importResult.colors.length, total: importResult.colors.length },
-          fonts: {
-            done: importResult.fonts.length + importResult.fontTokens.length,
-            total: importResult.fonts.length + importResult.fontTokens.length,
-          },
-          scripts: { done: importResult.scripts.length, total: importResult.scripts.length },
-          site: { done: 0, total: 0 },
-          rows: { done: 0, total: 0 },
-          mediaFolders: { done: 0, total: 0 },
-          redirects: { done: 0, total: 0 },
-        },
-      }))
+      const doneProgress = makeStaticRunDoneProgress(resolvedPlan, importResult)
+      setRunProgress(doneProgress)
       setResult(importResult)
+      // A run that lost uploads or references is not a clean success: say so,
+      // and open the log so the affected paths are on screen without a click.
+      const needsAttention = importNeedsAttention(doneProgress, importResult)
+      setLogOpen(needsAttention)
+      const media = doneProgress.categories.media
+      const mediaSummary = media.done < media.total
+        ? `${media.done} of ${media.total} assets uploaded`
+        : `${media.done} assets`
       pushToast({
-        kind: 'success',
-        title: 'Site imported',
-        body: `${importResult.pages.length} pages · ${importResult.styleRules.length} style rules · ${importResult.assets.length} assets`,
+        kind: needsAttention ? 'warning' : 'success',
+        title: needsAttention ? 'Site imported with warnings' : 'Site imported',
+        body: describeStaticImportResult(importResult, mediaSummary),
         location: 'site-workspace',
       })
     } catch (err) {
+      // A cancelled run already closed the modal and toasted from
+      // handleRunCancel — it is not a failure.
+      if (isAbortError(err)) return
       console.error('[SiteImportModal] commit failed:', err)
       const msg = getErrorMessage(err, 'Unknown import error')
       setRunProgress((prev) => ({ ...prev, phase: 'failed', currentItem: '', errorMessage: msg }))
       pushToast({ kind: 'error', title: 'Import failed', body: msg })
+    } finally {
+      if (runAbortRef.current === abortController) runAbortRef.current = null
     }
   }
 
   async function kickOffCmsRun(selectionToImport: BundleImportSelection) {
     if (!cmsBundleState) return
 
-    const rowCount = selectedCmsRowCount(selectionToImport, cmsBundleState.bundle)
-    const mediaCount = selectedCmsMediaCount(selectionToImport, cmsBundleState.bundle.media?.length ?? 0)
-    const mediaFolderCount = selectedCmsMediaFolderCount(selectionToImport, cmsBundleState.bundle)
-    const redirectCount = selectedCmsRedirectCount(selectionToImport, cmsBundleState.bundle)
-    const siteCount = selectionToImport.includeSite && cmsBundleState.bundle.site ? 1 : 0
+    const totals: CmsRunTotals = {
+      site: selectionToImport.includeSite && cmsBundleState.bundle.site ? 1 : 0,
+      rows: selectedCmsRowCount(selectionToImport, cmsBundleState.bundle),
+      media: selectedCmsMediaCount(selectionToImport, cmsBundleState.bundle.media?.length ?? 0),
+      mediaFolders: selectedCmsMediaFolderCount(selectionToImport, cmsBundleState.bundle),
+      redirects: selectedCmsRedirectCount(selectionToImport, cmsBundleState.bundle),
+    }
 
     setLogOpen(false)
     setResult(null)
     setCmsResult(null)
-    setRunProgress({
-      phase: 'applying',
-      currentItem: 'Importing site bundle…',
-      categories: {
-        pages: { done: 0, total: 0 },
-        styles: { done: 0, total: 0 },
-        colors: { done: 0, total: 0 },
-        fonts: { done: 0, total: 0 },
-        scripts: { done: 0, total: 0 },
-        site: { done: 0, total: siteCount },
-        rows: { done: 0, total: rowCount },
-        media: { done: 0, total: mediaCount },
-        mediaFolders: { done: 0, total: mediaFolderCount },
-        redirects: { done: 0, total: redirectCount },
-      },
-    })
+    setRunProgress(makeCmsRunProgress(totals))
     setStep('run')
 
     try {
@@ -477,22 +507,7 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
         setStep('analyze')
         return
       }
-      setRunProgress({
-        phase: 'done',
-        currentItem: '',
-        categories: {
-          pages: { done: 0, total: 0 },
-          styles: { done: 0, total: 0 },
-          colors: { done: 0, total: 0 },
-          fonts: { done: 0, total: 0 },
-          scripts: { done: 0, total: 0 },
-          site: { done: siteCount, total: siteCount },
-          rows: { done: importResult.rowsInserted + importResult.rowsReplaced + importResult.rowsSkipped, total: rowCount },
-          media: { done: importResult.mediaImported, total: mediaCount },
-          mediaFolders: { done: importResult.mediaFoldersImported, total: mediaFolderCount },
-          redirects: { done: importResult.redirectsImported, total: redirectCount },
-        },
-      })
+      setRunProgress(makeCmsRunDoneProgress(totals, importResult))
       setCmsResult(importResult)
     } catch (err) {
       const msg = getErrorMessage(err, 'Unknown import error')
@@ -505,20 +520,42 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
   function handleClose() {
     if (runProgress.phase === 'applying') return // uncancellable during commit
     if (cmsBundleState?.importing) return
+    if (step === 'run' && runProgress.phase === 'uploading') {
+      // Closing mid-upload (X, Escape, backdrop) is a cancel, not a detach —
+      // otherwise the run keeps uploading and commits after the UI is gone.
+      handleRunCancel()
+      return
+    }
     closeModal()
   }
 
   function handleRunCancel() {
-    // During upload phase we can close (orphaned assets are harmless per spec).
+    // Only the upload phase is cancellable — the store commit is one atomic
+    // mutation, so the footer disables Cancel once 'applying' starts.
+    runAbortRef.current?.abort()
+    runAbortRef.current = null
+    const uploaded = runProgress.categories.media.done
+    pushToast({
+      kind: 'info',
+      title: 'Import cancelled',
+      body: uploaded > 0
+        ? `Nothing was imported. ${uploaded} ${uploaded === 1 ? 'file' : 'files'} already uploaded ${uploaded === 1 ? 'stays' : 'stay'} in the Media Library.`
+        : 'Nothing was imported.',
+    })
     closeModal()
   }
 
   // Open the freshly-imported site: jump to the first imported page in the
-  // canvas, then close the wizard. Falls back to a plain close when nothing
-  // imported (e.g. a styles-only import).
+  // canvas, then close the wizard. An import with no pages (stylesheets only)
+  // opens the Site workspace, where its files sit in the Code panel.
   function handleOpenSite() {
     const firstPage = result?.pages[0]
-    if (firstPage) useEditorStore.getState().openPageInCanvas(firstPage.id)
+    if (firstPage) {
+      useEditorStore.getState().openPageInCanvas(firstPage.id)
+      navigate('/admin/site?table=pages&row=' + encodeURIComponent(firstPage.id))
+    } else {
+      navigate(workspacePath('site'))
+    }
     closeModal()
   }
 
@@ -536,6 +573,8 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
   const isCmsImporting = step === 'analyze' && cmsBundleState?.importing === true
 
   // ── Render ────────────────────────────────────────────────────────────────
+  const classNameProblems = step === 'conflicts' && plan && !cmsBundleState
+    ? classRenameProblems(plan, siteClassNames, resolutions.rules, resolutions.crossSheetClasses) : new Map<string, string>()
 
   return (
     <Dialog
@@ -549,6 +588,7 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
         <SiteImportFooter
           step={step}
           cmsBundleState={cmsBundleState}
+          plan={plan}
           selection={selection}
           runProgress={runProgress}
           cmsResult={cmsResult}
@@ -561,6 +601,7 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
           onAnalyzeNext={handleAnalyzeNext}
           onCmsAnalyzeNext={handleCmsAnalyzeNext}
           onConflictsImport={handleConflictsImport}
+          classNameProblemCount={classNameProblems.size}
           onRunCancel={handleRunCancel}
           onToggleLog={() => setLogOpen((o) => !o)}
           onOpenSite={handleOpenSite}
@@ -575,6 +616,9 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
           <DropStep
             busy={busy}
             errorMessage={errorMsg}
+            pluginPackage={pluginPackage}
+            canInstallPlugins={canInstallPluginPackage}
+            onOpenPlugins={handleOpenPlugins}
             onFilesReady={(files) => { void handleFilesReady(files) }}
             onZipReady={(file) => { void handleZipReady(file) }}
           />
@@ -631,38 +675,11 @@ export function SiteImportModal({ onCmsBundleImportComplete }: SiteImportModalPr
         {step === 'conflicts' && !cmsBundleState && plan && (
           <ConflictsStep
             plan={plan}
-            pageResolutions={pageResolutions}
-            ruleResolutions={ruleResolutions}
-            tokenResolutions={tokenResolutions}
-            onPageResolutionChange={(source, resolution) => {
-              setPageResolutions((prev) => {
-                const next = new Map(prev)
-                next.set(source, resolution)
-                return next
-              })
+            resolutions={resolutions}
+            onResolutionChange={(category, key, resolution) => {
+              setResolutions((prev) => ({ ...prev, [category]: new Map(prev[category]).set(key, resolution) }))
             }}
-            onRuleResolutionChange={(desiredName, resolution) => {
-              setRuleResolutions((prev) => {
-                const next = new Map(prev)
-                next.set(desiredName, resolution)
-                return next
-              })
-            }}
-            onTokenResolutionChange={(key, resolution) => {
-              setTokenResolutions((prev) => {
-                const next = new Map(prev)
-                next.set(key, resolution)
-                return next
-              })
-            }}
-            crossSheetResolutions={crossSheetResolutions}
-            onCrossSheetResolutionChange={(key, resolution) => {
-              setCrossSheetResolutions((prev) => {
-                const next = new Map(prev)
-                next.set(key, resolution)
-                return next
-              })
-            }}
+            classNameProblems={classNameProblems}
           />
         )}
 

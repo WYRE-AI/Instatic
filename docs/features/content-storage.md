@@ -26,7 +26,9 @@ The schema for a collection. One row per collection.
 
 | Column            | Type      | Notes                                                            |
 |-------------------|-----------|------------------------------------------------------------------|
-| `id`              | text PK   |                                                                  |
+| `id`              | text PK   | Physical key: the logical id on main, `<branch>:<logical>` on a branch |
+| `branch_id`       | text      | `main` by default; see [`branches.md`](branches.md)                 |
+| `logical_id`      | text      | Generated from `id` + `branch_id` — the id content code uses      |
 | `name`            | text      | Human-readable                                                   |
 | `slug`            | text      | URL-safe (kebab-case)                                            |
 | `kind`            | text      | `'postType' \| 'data' \| 'page' \| 'component' \| 'layout'`      |
@@ -36,6 +38,7 @@ The schema for a collection. One row per collection.
 | `primary_field_id`| text      | Field id used as the row's display name in grids / pickers      |
 | `fields_json`     | jsonb     | `DataField[]` — the schema                                       |
 | `system`          | boolean   | `true` for seeded tables (`posts`, `pages`, `components`, `layouts`) |
+| `created_by_plugin_id` | text | Plugin that created the table via `cms.content.tables.create`; null for user/import-created tables. The plugin host's `@own-created` contentAccess marker resolves against it. |
 | `created_*`, `updated_*` | -  | Standard audit fields                                            |
 
 ### `data_rows`
@@ -44,10 +47,12 @@ One row per content row.
 
 | Column                  | Type       | Notes                                                           |
 |-------------------------|------------|-----------------------------------------------------------------|
-| `id`                    | text PK    |                                                                 |
-| `table_id`              | text FK    | → `data_tables.id`                                              |
+| `id`                    | text PK    | Physical key: the logical id on main, `<branch>:<logical>` on a branch |
+| `branch_id`             | text       | `main` by default; repositories read and write one branch per `BranchScope` |
+| `logical_id`            | text       | Generated from `id` + `branch_id`; the id every API and tree carries |
+| `table_id`              | text FK    | → `data_tables.id` (physical — a branch row points at the branch's table) |
 | `cells_json`            | jsonb      | `Record<fieldId, cellValue>`                                    |
-| `slug`                  | text       | Denormalized from `cells_json.slug` for fast route lookup       |
+| `slug`                  | text       | Same value as `cells_json.slug`, kept as a column for route lookup and the unique index |
 | `status`                | text       | `'draft' \| 'published' \| 'unpublished' \| 'scheduled'`        |
 | `author_user_id`        | text FK    | The post's author (nullable)                                    |
 | `created_by_user_id`    | text FK    | Who created the row                                             |
@@ -68,11 +73,21 @@ Snapshot of a published row at publish time. One row per version.
 | `id`            | text PK|                                                        |
 | `row_id`        | text FK| → `data_rows.id`                                       |
 | `version_number`| int    | Monotonic per row                                      |
-| `cells_json`    | jsonb  | Snapshot at publish time                               |
+| `cells_json`    | jsonb  | Snapshot at publish time. A page version holds the page's small cells (title, slug, template, access, `seo`); its tree is in `page_trees` |
+| `site_snapshot_id` | text FK | Page versions: the `site_snapshots` row the publish wrote (`on delete set null`) |
+| `page_tree_hash` | text FK | Page versions: → `page_trees.hash`. Null on versions written before migration `047_page_trees` |
 | `created_at`    | timestamp |                                                     |
 | `created_by_user_id` | text FK | Who published this version                       |
 
 Used to render the **currently-published** page (vs. the in-progress draft on the row). The publish handler writes a new version on each `Publish`.
+
+### `page_trees`
+
+A published page tree (`{ nodes, rootNodeId }`), stored once per distinct content and keyed by `hash` (`contentHash`, sha256 of canonical JSON). A site publish writes a version for every page, changed or not, so an unchanged page shares one tree across all its versions. Written by `storePageTree` (`server/repositories/data/versions.ts`) from `persistSitePublish` and bundle import; read back through `parseStoredPageTree`. Version history restores a page from here; a version without `page_tree_hash` falls back to the page inside its site snapshot, and one with neither cannot be restored.
+
+### `data_attachments` and `data_row_attachments`
+
+Private files that belong to a row, today only the uploads of a CMS form submission. `data_attachments` holds the immutable bytes and metadata (`name`, `filename`, `mime_type`, `size_bytes`, `content_bytes`), owned by a logical row id (`owner_row_id`). `data_row_attachments` links an attachment to each branch copy of that row and cascades with it. A trigger deletes the bytes once no copy of the owning row is left. They are never part of `cells_json`, never public, and are read only through `server/repositories/rowAttachments.ts`. Added by migration `050_private_row_attachments`. Feature doc: [`cms-native-forms.md`](cms-native-forms.md) → "Private file attachments".
 
 ---
 
@@ -148,13 +163,17 @@ operations deterministic; nested values remain keyed by their item field ids.
 
 These do the boundary validation — handlers and modules read through them rather than typing `cells.foo as string`.
 
-To compute the denormalized, URL-normalized slug for a row (empty string when the table has no `slug` field):
+A row's slug is stored twice: the `slug` column (what the router and the unique index read) and the `slug` cell (what the admin shows). Every write leaves the two holding the same value. A writer that takes the slug from cells settles it first:
 
 ```ts
-slugForTable(table, cells)   // → string  (applies slugFromTitle; empty for tables without a slug field)
+settleRowSlug(table, cells)      // → { cells, slug }: the normalised slug, and cells carrying that same value
+rowSlugError(table, slug)        // → string | null: why a page cannot have this slug (empty, or a reserved first segment)
+cellsWithSlug(table, cells, slug) // → cells with the slug cell set to `slug`; unchanged for a table without a slug field
 ```
 
-This is the single source of truth for slug derivation used by all admin write paths (`rows.ts`, `tables.ts`). Pass the result directly to `createDataRow` / `saveDataRowDraft`.
+`settleRowSlug` normalises with `slugFromTitle` (one kebab-case segment), except on the `pages` table, where a slug is a path and goes through `normalizePageSlug` so `docs/getting-started` keeps its slash. The slug is empty for a table without a `slug` field. `slugForTable(table, cells)` is the slug half on its own.
+
+The admin write paths (`rows.ts`, `tables.ts`: create, save, restore a version) call `settleRowSlug`. A save or a restore that would move a page to a slug it cannot have answers `400` with the `rowSlugError` message. So a slug typed as `Bad Slug!!` is saved, and shown, as `bad-slug`. The plugin content API stores a plugin's slug as given and uses `cellsWithSlug` to write the same value to the cell. A bundle import keeps the archive's slug column and brings a differing slug cell into step with it.
 
 ---
 
@@ -222,22 +241,24 @@ handlePublishRoute / publishDataRow
     │
     ├─→ load the row (with draft cells)
     ├─→ insert into data_row_versions with current cells + version_number = next
-    ├─→ update row: status = 'published', published_at = now, published_by_user_id, etc.
+    ├─→ update row: status = 'published', published_at = explicit date, else the row's own, else now; published_by_user_id, etc.
     ├─→ if dependent pages reference this row (loops / queries), republish them
     └─→ emit publish.after hook
 ```
 
-The published `SiteDocument` is stored ONCE per full publish in `site_snapshots` (with a content hash used by the publish-status check); each page's `data_row_versions` row references it via `site_snapshot_id` and carries only its page-scoped `runtime_assets_json`. Readers reassemble the `PublishedPageSnapshot` from the join — that snapshot is the canonical audit record. After it's written, the publisher routes through the three-layer pipeline:
+The version row and `data_rows` carry the same `published_at`. A re-publish keeps the date the row already has, so a correction does not move an entry to today; see [content-workspace.md](content-workspace.md) → "Publish dates" for the rules and the endpoint that sets it.
+
+The published `SiteDocument` is stored ONCE per full publish in `site_snapshots` (with a content hash used by the publish-status check); each page's `data_row_versions` row references it via `site_snapshot_id`, carries its page-scoped `runtime_assets_json`, and points at its tree in `page_trees` via `page_tree_hash`. Readers reassemble the `PublishedPageSnapshot` from the join — that snapshot is the canonical audit record. Each full publish prunes the snapshots no page row's active version references (`pruneUnreferencedSiteSnapshots`); superseded version rows keep their history with `site_snapshot_id` set to null, and their tree stays in `page_trees`. Before the publish transaction, `backfillVersionPageTrees` copies the tree out of the snapshot for any version written before `page_trees` existed, so pruning never takes a restorable version's content with it. After it's written, the publisher routes through the three-layer pipeline:
 
 - **Layer A** — the publisher renders **every** page (for postType rows, the matched entry template), runs the full `applyPublishedHtmlPipeline`, and writes the final HTML to `uploads/published/<inactive-slot>/<route>.html` — a fully-static page bakes a complete document, a page with dynamic nodes bakes a static shell with `<instatic-hole>` placeholders. The CSS bundles + runtime JS are baked into the same slot. After all pages are written the symlink `current` atomic-flips to the new slot. Served entirely from disk — no DB for HTML/CSS/JS.
 - **Layer B** — the in-memory render cache evicts lazily via `bumpPublishVersion()`.
-- **Layer C** — when a page contains dynamic nodes (auto-detected from binding sources, loop sources, module flags, VC refs), the publisher emits `<instatic-hole>` placeholders in the rendered HTML; the hole runtime fetches each fragment lazily from `/_instatic/hole/<nodeId>?v=<publishVersion>&u=<page-url>`, forwarding the originating page path/query so route bindings and loop pagination resolve inside the fragment.
+- **Layer C** — when a page contains dynamic nodes (auto-detected from binding sources, loop sources, module flags, VC refs), the publisher emits `<instatic-hole>` placeholders in the rendered HTML; the hole runtime fetches each fragment lazily from `/_instatic/hole/<nodeId>?v=<snapshotHash>&u=<page-url>`, forwarding the originating page path/query so route bindings and loop pagination resolve inside the fragment.
 
-For postType rows, `publishDataRow` does the same but incrementally: writes the single row's artefact into the ACTIVE slot via `tmp + rename` (no full slot swap), bumps publishVersion, and removes the old slug's artefact if the slug changed.
+For postType rows, `publishDataRow` does the same but incrementally: removes from the ACTIVE slot the baked pages that loop over the row's table (they render live until the next full publish), writes the single row's artefact via `tmp + rename` (no full slot swap), bumps publishVersion, and removes the old slug's artefact if the slug changed. Unpublishing or deleting a published row removes the same listing pages along with the row's own artefact.
 
 See [docs/features/publisher.md](publisher.md) for the full pipeline.
 
-For **post-types**, public row routes require an explicitly authored entry template (a `pages` row with `template.target = { kind: 'postTypes', tableSlugs: [table.slug] }`). When you publish a post, the renderer resolves the template chain for the entry route (`resolveTemplateChain`) and renders the merged tree with the post row pushed onto the entry stack as `currentEntry`. Dynamic bindings on the template nodes resolve `currentEntry.title`, `currentEntry.body`, etc. Without a matching entry template, the published row exists in the CMS but its public detail URL returns 404. See [docs/features/templates.md](templates.md) for the full template model.
+For **post-types**, public row routes require an explicitly authored entry template (a `pages` row with `template.target = { kind: 'postTypes', tableSlugs: [table.slug] }`). When you publish a post, the renderer resolves the template chain for the entry route (`resolveTemplateChain`) and renders the merged tree with the post row pushed onto the entry stack as `currentEntry`. Dynamic bindings on the template nodes resolve `currentEntry.title`, `currentEntry.body`, etc. Media cells — `featuredMedia` and every schema-declared `media` field, including repeater media — resolve to public `/uploads/…` paths exactly as they do inside a `data.rows` loop (`publishedDataRowToEntryItem` in `server/publish/loopPrefetch.ts`), so the same binding renders the same URL on a detail page and in a list. Without a matching entry template, the published row exists in the CMS but its public detail URL returns 404. See [docs/features/templates.md](templates.md) for the full template model.
 
 ### Scheduled publishing
 
@@ -298,7 +319,7 @@ When a published row has a non-empty `data_tables.route_base`, the public URL is
 | Reading `cells.foo as string`                                 | Use the readers in `src/core/data/cells.ts`                  |
 | Renaming or deleting a system table                           | Blocked at the repository layer; UI hides the affordance     |
 | Renaming a `builtIn: true` field on a postType                | Disable instead — the underlying field id is reserved        |
-| Writing into `cells_json` directly without re-denormalizing `slug` | Use `slugForTable(table, cells)` from `src/core/data/cells.ts`, then pass the result to the repository function |
+| Writing a row whose `slug` cell and `slug` column differ | Use `settleRowSlug(table, cells)` from `src/core/data/cells.ts` and pass both results to the repository function |
 | Computing the published URL by stringing `id` together        | Use `routeBase` + the row's `slug`                           |
 | Skipping the version write on publish                         | `publishDataRow` always writes a `data_row_versions` row     |
 | Manually setting `status: 'published'` without going through the publish path | The publish path runs the renderer, writes a version, and fires hooks |
@@ -311,7 +332,7 @@ Every successful content write fires one of three events on the hook bus alongsi
 
 | Event                       | Fires when                                                                 | Payload                                                                                  |
 |-----------------------------|-----------------------------------------------------------------------------|------------------------------------------------------------------------------------------|
-| `content.entry.created`     | A new row is inserted (admin CMS, plugin via `api.cms.content`)              | `{ tableSlug, entryId, actor }`                                                          |
+| `content.entry.created`     | A new row is inserted (admin CMS, public form, plugin via `api.cms.content`) | `{ tableSlug, entryId, actor }`                                                          |
 | `content.entry.updated`     | A row's cells / slug / status change (draft save, publish, schedule, move)  | `{ tableSlug, entryId, changedFieldIds, actor }`                                         |
 | `content.entry.deleted`     | A row is soft-deleted                                                       | `{ tableSlug, entryId, actor }`                                                          |
 
@@ -321,10 +342,10 @@ The `actor` shape:
 type ContentEntryActor =
   | { kind: 'user'; userId: string }
   | { kind: 'plugin'; pluginId: string }
-  | { kind: 'system' }  // schedulers, scheduled-publish tick
+  | { kind: 'system' }  // public forms, schedulers, scheduled-publish tick
 ```
 
-There's also one filter — `content.entry.cells` — that runs over the cell bag BEFORE persistence. All write paths — admin HTTP handlers (`rows.ts`, `tables.ts`) and the plugin `api.cms.content.*` surface — apply it via `applyContentEntryCellsFilter` from `server/publish/contentEvents.ts`. Plugins use it to validate, normalize, or auto-fill cells:
+There's also one filter — `content.entry.cells` — that runs over the cell bag BEFORE persistence. It runs for saves on a branch as well as on `main` (context `branch: true`). A plugin's handler runs only for tables its granted permissions and `contentAccess` let it both read and write, and `content.entry.*` events reach only plugins that may read the table (rules: `server/plugins/protocol/hookRules.ts`). Admin HTTP handlers (`rows.ts`, `tables.ts`) and the plugin `api.cms.content.*` surface apply it via `applyContentEntryCellsFilter` from `server/publish/contentEvents.ts`. Plugins use it to validate, normalize, or auto-fill cells:
 
 ```ts
 api.cms.hooks.filter('content.entry.cells', (cells, { tableSlug, entryId, actor }) => {
@@ -337,7 +358,7 @@ api.cms.hooks.filter('content.entry.cells', (cells, { tableSlug, entryId, actor 
 })
 ```
 
-Events are emitted from `server/publish/contentEvents.ts`, which also exports `applyContentEntryCellsFilter`. Admin CMS handlers and plugin handlers both call these helpers directly; the publish scheduler emits the `system` actor variant.
+Events are emitted from `server/publish/contentEvents.ts`, which also exports `applyContentEntryCellsFilter`. Admin CMS handlers, the public form handler, and plugin handlers call these helpers directly; public submissions and the publish scheduler emit the `system` actor variant.
 
 ---
 
