@@ -5,7 +5,8 @@ import { sqliteMigrations } from '../../../db/migrations-sqlite'
 import { runMigrations } from '../../../db/runMigrations'
 import type { DbClient } from '../../../db/client'
 import { createUser } from '../../users'
-import { persistDataRowPublish } from '../publish'
+import { persistDataRowPublish, setDataRowPublishedAt } from '../publish'
+import { isoDate } from '@core/utils/isoDate'
 
 async function freshDb(): Promise<DbClient> {
   const db = createSqliteClient(':memory:')
@@ -114,5 +115,88 @@ describe('persistDataRowPublish — published_at semantics', () => {
 
     expect(olderRepublish.row.publishedAt).toBe(olderFirstPublish.row.publishedAt)
     expect(olderRepublish.row.publishedAt! < newerFirstPublish.row.publishedAt!).toBe(true)
+  })
+
+  it('stores the same published_at on data_rows and the active data_row_versions row', async () => {
+    const publisher = await createUser(db, {
+      email: 'publisher4@example.com',
+      displayName: 'Percy Publisher',
+      passwordHash: 'h-publisher',
+      roleId: 'admin',
+    })
+    const rowId = nanoid()
+    await db`
+      insert into data_rows (id, table_id, cells_json, slug, status)
+      values (${rowId}, ${'posts'}, ${'{}'}, ${'stored-date-post'}, ${'draft'})
+    `
+
+    const first = await persistDataRowPublish(db, rowId, publisher.id)
+    const { rows: afterFirst } = await db<{
+      row_published_at: string | Date
+      version_published_at: string | Date
+    }>`
+      select data_rows.published_at as row_published_at,
+             data_row_versions.published_at as version_published_at
+      from data_rows
+      join data_row_versions on data_row_versions.id = data_rows.active_version_id
+      where data_rows.id = ${rowId}
+    `
+    expect(isoDate(afterFirst[0]!.row_published_at)).toBe(first.version.publishedAt)
+    expect(isoDate(afterFirst[0]!.version_published_at)).toBe(first.version.publishedAt)
+
+    // A mid-flight date correction must still leave both tables aligned after
+    // the next publish — the row UPDATE resolves published_at and the new
+    // version row reuses that returned value in the same transaction.
+    const corrected = '2024-01-15T12:00:00.000Z'
+    await setDataRowPublishedAt(db, rowId, corrected, publisher.id)
+    await sleepPastTimestampResolution()
+    const republish = await persistDataRowPublish(db, rowId, publisher.id)
+
+    const { rows: afterRepublish } = await db<{
+      row_published_at: string | Date
+      version_published_at: string | Date
+    }>`
+      select data_rows.published_at as row_published_at,
+             data_row_versions.published_at as version_published_at
+      from data_rows
+      join data_row_versions on data_row_versions.id = data_rows.active_version_id
+      where data_rows.id = ${rowId}
+    `
+    expect(isoDate(afterRepublish[0]!.row_published_at)).toBe(corrected)
+    expect(isoDate(afterRepublish[0]!.version_published_at)).toBe(corrected)
+    expect(republish.version.publishedAt).toBe(corrected)
+    expect(republish.row.publishedAt).toBe(corrected)
+  })
+
+  it('writes the override date to both tables when publishing with publishedAtOverride', async () => {
+    const publisher = await createUser(db, {
+      email: 'publisher5@example.com',
+      displayName: 'Percy Publisher',
+      passwordHash: 'h-publisher',
+      roleId: 'admin',
+    })
+    const rowId = nanoid()
+    const override = '2023-06-01T08:30:00.000Z'
+    await db`
+      insert into data_rows (id, table_id, cells_json, slug, status)
+      values (${rowId}, ${'posts'}, ${'{}'}, ${'override-post'}, ${'draft'})
+    `
+
+    const result = await persistDataRowPublish(db, rowId, publisher.id, override)
+    const { rows } = await db<{
+      row_published_at: string | Date
+      version_published_at: string | Date
+    }>`
+      select data_rows.published_at as row_published_at,
+             data_row_versions.published_at as version_published_at
+      from data_rows
+      join data_row_versions on data_row_versions.id = data_rows.active_version_id
+      where data_rows.id = ${rowId}
+    `
+
+    expect(result.row.publishedAt).toBe(override)
+    expect(result.version.publishedAt).toBe(override)
+    expect(isoDate(rows[0]!.row_published_at)).toBe(override)
+    expect(isoDate(rows[0]!.version_published_at)).toBe(override)
   })
 })
