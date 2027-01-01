@@ -1,3 +1,6 @@
+import { exportRowAttachments } from '../../repositories/rowAttachments'
+import { PrivateArchiveFiles } from '../../archive/privateFiles'
+import { attachmentArchivePath, type BundleAttachment } from '@core/data/attachments'
 /**
  * Site bundle export endpoint.
  *
@@ -30,18 +33,28 @@
  * B8 because the bundle bytes include every author's drafts, which
  * `site.read` (held by Client) should not imply.
  *
- * Additionally: row visibility is filtered via `canSeeAllDataRows`.
- * A caller without `content.edit.any` / `content.publish.any` /
- * `content.manage` only exports their own rows. This closes the G5
- * leak (the previous implementation returned every row regardless of
- * the caller's content visibility scope).
+ * Additionally: table and row visibility use the same predicates as direct
+ * row/attachment reads. The transfer capability never grants access to
+ * otherwise unreadable content or private attachments.
+ * The draft site shell needs `site.read`, and media files and folders need
+ * `media.read`; without them the bundle leaves those parts out, as it does
+ * for tables.
+ * The bundle holds the rows the caller can read: every row of the table
+ * families it can open, or only its own rows when it is held to those.
  */
+import { exportBundlePublication } from '../../repositories/bundlePublication'
+import { runtimeArchivePath, type BundlePublication } from '@core/data/bundlePublication'
+import { serializeCollabAwareWrite } from '../../repositories/rowWriteEvents'
+import { withPublishLock } from '../../publish/publishState'
+import { runPublishFlush } from '../../publish/publishFlush'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DbClient } from '../../db/client'
-import { requireCapability } from '../../auth/authz'
+import { requireCapability, userHasCapability } from '../../auth/authz'
 import { getDraftSite } from '../../repositories/site'
 import { listDataTables } from '../../repositories/data/tables'
+import { listProtectedTables } from '../../repositories/data/tableAccess'
+import type { AccessRule } from '@core/members'
 import { listDataRows } from '../../repositories/data/rows'
 import { listExportableRedirects } from '../../repositories/data/publish'
 import { listMediaAssetsForExport, countMediaAssetsForExport } from '../../repositories/media'
@@ -54,8 +67,9 @@ import {
   mediaArchivePath,
   type SiteBundleArchiveManifest,
 } from '@core/data/bundleArchive'
-import { canSeeAllDataRows } from './data/access'
+import { canReadTable, canReadDataRow, rowVisibilityFor, seesOnlyOwnRows } from '../../auth/dataAccess'
 import { createStoredZipStream, estimateStoredZipSize, type StoredZipEntry } from '../../archive/storedZip'
+import { isMainScope, resolveBranchScopeById, type BranchScope } from '../../branches/scope'
 
 const EXPORT_PATH = `${CMS_API_PREFIX}/export`
 const EXPORT_ESTIMATE_PATH = `${CMS_API_PREFIX}/export/estimate`
@@ -99,7 +113,13 @@ function mediaEntryMetadata(asset: ExportableAsset, sizeBytes = asset.sizeBytes)
 interface ExportSelection {
   shell: NonNullable<Awaited<ReturnType<typeof getDraftSite>>>
   tables: Awaited<ReturnType<typeof listDataTables>>
+  /** Access rules of the exported tables that are not open to anyone. */
+  tableAccess: Record<string, AccessRule>
   rows: Awaited<ReturnType<typeof listDataRows>>
+  publication: BundlePublication
+  runtimeBytes: Uint8Array[]
+  attachments: BundleAttachment[]
+  attachmentPaths: string[]
   includeMedia: boolean
   includeSite: boolean
   /** Folder tree, or undefined when folders weren't requested. */
@@ -111,6 +131,7 @@ interface ExportSelection {
 export async function handleExportRoute(
   req: Request,
   db: DbClient,
+  scope: BranchScope,
   options: CmsHandlerOptions = {},
 ): Promise<Response | null> {
   const url = new URL(req.url)
@@ -124,12 +145,15 @@ export async function handleExportRoute(
   const user = await requireCapability(req, db, 'data.export')
   if (user instanceof Response) return user
 
+  const mayReadSite = userHasCapability(user, 'site.read')
+  const mayReadMedia = userHasCapability(user, 'media.read')
+
   // Summary — total counts of the non-table export categories, so the dialog
   // can label and disable categories independent of the current selection.
   if (isSummary) {
     const [media, mediaFolders, redirects] = await Promise.all([
-      countMediaAssetsForExport(db),
-      listExportableMediaFolders(db),
+      mayReadMedia ? countMediaAssetsForExport(db) : 0,
+      mayReadMedia ? listExportableMediaFolders(db) : [],
       listExportableRedirects(db),
     ])
     return jsonResponse({ media, mediaFolders: mediaFolders.length, redirects: redirects.length })
@@ -143,6 +167,8 @@ export async function handleExportRoute(
   let includeSite: boolean
   let includeMediaFolders: boolean
   let includeRedirects: boolean
+  // The form-POST download names its branch in the body (see ExportRequestSchema).
+  let exportScope = scope
 
   if (req.method === 'POST') {
     const exportReq = await readValidatedBody(req, ExportRequestSchema, {
@@ -156,6 +182,11 @@ export async function handleExportRoute(
     includeSite = exportReq.includeSite ?? true
     includeMediaFolders = exportReq.includeMediaFolders ?? true
     includeRedirects = exportReq.includeRedirects ?? true
+    if (exportReq.branchId !== undefined) {
+      const requested = await resolveBranchScopeById(req, db, exportReq.branchId)
+      if (requested instanceof Response) return requested
+      exportScope = requested
+    }
   } else {
     // GET supports whole-table selection only (comma-separated ids); row-level
     // subsets are a POST-only concern (the export dialog always POSTs).
@@ -169,75 +200,112 @@ export async function handleExportRoute(
     includeRedirects = url.searchParams.get('includeRedirects') !== '0'
   }
 
-  // Always load the site shell — needed for sourceSiteName even when includeSite=false
-  const shell = await getDraftSite(db)
-  if (!shell) {
-    return jsonResponse({ error: 'Site not initialised — run setup before exporting' }, { status: 404 })
+  includeSite &&= mayReadSite
+  includeMedia &&= mayReadMedia
+  includeMediaFolders &&= mayReadMedia
+
+  const privateFiles = new PrivateArchiveFiles()
+  try {
+    await runPublishFlush()
+    const selection = await withPublishLock(() => serializeCollabAwareWrite(() => db.transaction(async (db): Promise<ExportSelection | Response> => {
+      // Always load the site shell — needed for sourceSiteName even when includeSite=false
+      const shell = await getDraftSite(db, exportScope)
+      if (!shell) {
+        return jsonResponse({ error: 'Site not initialised — run setup before exporting' }, { status: 404 })
+      }
+
+      // Resolve the table set: all tables for a full export, or just the named ones.
+      const selectionByTable = selections ? new Map(selections.map((s) => [s.tableId, s])) : null
+      // A table family the caller cannot open is not exported: `data.export`
+      // says the caller may take a bundle, not which tables it may read.
+      let tables = (await listDataTables(db, exportScope)).filter((table) => canReadTable(user, table))
+      if (selectionByTable) {
+        tables = tables.filter((t) => selectionByTable.has(t.id))
+      }
+
+      // Apply the same table and row gates as direct downloads before collecting
+      // publication snapshots or private bytes. Export is not a read capability.
+      const visibility = rowVisibilityFor(user)
+      const rowsPerTable = await Promise.all(
+        tables.map(async (table) => {
+          const all = (await listDataRows(db, exportScope, table.id, visibility)).filter((row) => canReadDataRow(user, row))
+          const sel = selectionByTable?.get(table.id)
+          if (!sel?.rowIds) return all
+          const want = new Set(sel.rowIds)
+          return all.filter((r) => want.has(r.id))
+        }),
+      )
+      const rows = rowsPerTable.flat().map((row) => isMainScope(exportScope) ? row : { ...row, status: 'draft' as const, publishedAt: null, scheduledPublishAt: null })
+
+      // Media folder tree — cheap; gather whenever requested.
+      const mediaFolders = includeMediaFolders ? await listExportableMediaFolders(db) : undefined
+
+      // Redirects — keep the bundle self-consistent: only include redirects whose
+      // table AND target row are part of this export, so the import can restore
+      // them without dangling foreign keys (both FKs cascade-delete in the schema).
+      let redirects: SiteBundle['redirects']
+      if (includeRedirects) {
+        const selectedTableIds = new Set(tables.map((t) => t.id))
+        const selectedRowIds = new Set(rows.map((r) => r.id))
+        const all = await listExportableRedirects(db)
+        redirects = all.filter(
+          (r) => selectedTableIds.has(r.tableId) && selectedRowIds.has(r.targetRowId),
+        )
+      }
+
+      // A table's access rule is a live setting on the main branch.
+      const exportedTableIds = new Set(tables.map((t) => t.id))
+      const tableAccess = Object.fromEntries(
+        (isMainScope(exportScope) ? await listProtectedTables(db) : [])
+          .filter((entry) => exportedTableIds.has(entry.id))
+          .map((entry) => [entry.id, entry.rule]),
+      )
+
+      const { publication, bytes: runtimeBytes } = await exportBundlePublication(db, exportScope, rows.map((row) => row.id))
+      // A published site snapshot holds every page, component and layout. A
+      // row that was once a page keeps its link to one after it is moved to a
+      // custom table, so only an exporter who may read all of the site gets
+      // the versions with their snapshots.
+      if (!mayReadSite || !canReadTable(user, { system: true }) || seesOnlyOwnRows(user)) {
+        publication.snapshots = []
+        for (const row of publication.rows) row.versions = row.versions.map((version) => ({ ...version, siteSnapshotId: null }))
+      }
+      const { attachments, paths: attachmentPaths } = await exportRowAttachments(db, exportScope, rows.map((row) => row.id), isEstimate ? undefined : (bytes) => privateFiles.add(bytes))
+      const selection: ExportSelection = {
+        attachments, attachmentPaths,
+        shell,
+        publication,
+        runtimeBytes,
+        tables,
+        tableAccess,
+        rows,
+        includeMedia,
+        includeSite,
+        mediaFolders,
+        redirects,
+      }
+
+      return selection
+    })))
+    if (selection instanceof Response) return selection
+
+    // Media is embedded only when requested AND an uploads dir is configured —
+    // both the estimate and the real export gate on this so they stay in sync.
+    const wantMedia = includeMedia && Boolean(options.uploadsDir)
+    const assets = wantMedia ? await listMediaAssetsForExport(db) : []
+    const archiveAssets = wantMedia && options.uploadsDir
+      ? await resolveArchiveAssets(assets, options.uploadsDir)
+      : []
+
+    if (isEstimate) {
+      return estimateResponse(selection, wantMedia, archiveAssets)
+    }
+
+    return await downloadResponse(selection, wantMedia, archiveAssets, privateFiles)
+  } catch (err) {
+    await privateFiles.cleanup()
+    throw err
   }
-
-  // Resolve the table set: all tables for a full export, or just the named ones.
-  const selectionByTable = selections ? new Map(selections.map((s) => [s.tableId, s])) : null
-  let tables = await listDataTables(db)
-  if (selectionByTable) {
-    tables = tables.filter((t) => selectionByTable.has(t.id))
-  }
-
-  // Load rows per table (parallel), applying each table's row subset if one was
-  // given. Visibility filtering: a caller without `content.edit.any` /
-  // `content.publish.any` / `content.manage` only sees their own rows in the
-  // bundle, so a Client with `data.export` can't download every author's drafts
-  // (G5 fix — see capabilities review).
-  const visibility = canSeeAllDataRows(user) ? {} : { ownerUserId: user.id }
-  const rowsPerTable = await Promise.all(
-    tables.map(async (table) => {
-      const all = await listDataRows(db, table.id, visibility)
-      const sel = selectionByTable?.get(table.id)
-      if (!sel?.rowIds) return all
-      const want = new Set(sel.rowIds)
-      return all.filter((r) => want.has(r.id))
-    }),
-  )
-  const rows = rowsPerTable.flat()
-
-  // Media folder tree — cheap; gather whenever requested.
-  const mediaFolders = includeMediaFolders ? await listExportableMediaFolders(db) : undefined
-
-  // Redirects — keep the bundle self-consistent: only include redirects whose
-  // table AND target row are part of this export, so the import can restore
-  // them without dangling foreign keys (both FKs cascade-delete in the schema).
-  let redirects: SiteBundle['redirects']
-  if (includeRedirects) {
-    const selectedTableIds = new Set(tables.map((t) => t.id))
-    const selectedRowIds = new Set(rows.map((r) => r.id))
-    const all = await listExportableRedirects(db)
-    redirects = all.filter(
-      (r) => selectedTableIds.has(r.tableId) && selectedRowIds.has(r.targetRowId),
-    )
-  }
-
-  const selection: ExportSelection = {
-    shell,
-    tables,
-    rows,
-    includeMedia,
-    includeSite,
-    mediaFolders,
-    redirects,
-  }
-
-  // Media is embedded only when requested AND an uploads dir is configured —
-  // both the estimate and the real export gate on this so they stay in sync.
-  const wantMedia = includeMedia && Boolean(options.uploadsDir)
-  const assets = wantMedia ? await listMediaAssetsForExport(db) : []
-  const archiveAssets = wantMedia && options.uploadsDir
-    ? await resolveArchiveAssets(assets, options.uploadsDir)
-    : []
-
-  if (isEstimate) {
-    return estimateResponse(selection, wantMedia, archiveAssets)
-  }
-
-  return downloadResponse(selection, wantMedia, archiveAssets)
 }
 
 /**
@@ -262,6 +330,8 @@ function estimateResponse(
       sizeBytes: manifestBytes.byteLength,
       usesDataDescriptor: false,
     },
+    ...selection.attachments.map((file, index) => ({ path: attachmentArchivePath(index), sizeBytes: file.sizeBytes })),
+    ...selection.publication.files.map((file, index) => ({ path: runtimeArchivePath(index), sizeBytes: file.sizeBytes })),
     ...(wantMedia
       ? assets.map(({ asset, sizeBytes }) => ({
           path: mediaArchivePath(asset.storagePath),
@@ -278,6 +348,7 @@ async function downloadResponse(
   selection: ExportSelection,
   wantMedia: boolean,
   assets: ExportArchiveAsset[],
+  privateFiles: PrivateArchiveFiles,
 ): Promise<Response> {
   const media: SiteBundleArchiveManifest['media'] = wantMedia
     ? assets.map(({ asset, sizeBytes }) => mediaEntryMetadata(asset, sizeBytes))
@@ -291,6 +362,8 @@ async function downloadResponse(
       sizeBytes: manifestBytes.byteLength,
       source: manifestBytes,
     },
+    ...selection.attachments.map((file, index) => ({ path: attachmentArchivePath(index), sizeBytes: file.sizeBytes, source: selection.attachmentPaths[index]! })),
+    ...selection.publication.files.map((file, index) => ({ path: runtimeArchivePath(index), sizeBytes: file.sizeBytes, source: selection.runtimeBytes[index]! })),
     ...assets.map(({ asset, filePath, sizeBytes }) => ({
       path: mediaArchivePath(asset.storagePath),
       sizeBytes,
@@ -299,10 +372,12 @@ async function downloadResponse(
   ]
 
   const timestamp = new Date().toISOString().slice(0, 19).replace(/[:.]/g, '-')
-  return new Response(createStoredZipStream(archiveEntries), {
+  return new Response(privateFiles.stream(createStoredZipStream(archiveEntries)), {
     headers: {
       'content-type': 'application/zip',
       'content-disposition': `attachment; filename="site-bundle-${timestamp}.zip"`,
+      'cache-control': 'private, no-store',
+      'x-content-type-options': 'nosniff',
     },
   })
 }
@@ -338,7 +413,10 @@ function buildArchiveManifest(
     exportedAt: new Date().toISOString(),
     sourceSiteName: selection.shell.name,
     ...(selection.includeSite ? { site: selection.shell } : {}),
+    publication: selection.publication,
+    attachments: selection.attachments,
     tables: selection.tables,
+    ...(Object.keys(selection.tableAccess).length > 0 ? { tableAccess: selection.tableAccess } : {}),
     rows: selection.rows,
     ...(media !== undefined ? { media } : {}),
     ...(selection.mediaFolders !== undefined ? { mediaFolders: selection.mediaFolders } : {}),

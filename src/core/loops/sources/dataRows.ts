@@ -19,14 +19,17 @@
  *   - tableId (required) — the data table to iterate
  */
 
+import { MAIN_BRANCH_ID, physicalId } from '@core/branches'
 import type { LoopEntitySource, LoopFetchResult, LoopItem, LoopSourceDb } from '@core/loops/types'
+import { cellFilterSql, cellOrderSql, parseCellFilter, parseCellOrder, type CellFilter } from '../cellFilter'
 import { isoDate } from '../../utils/isoDate'
 import { firstImagePathFromMarkdown } from '@core/markdown/renderMarkdown'
 import { normalizeRouteBase } from '@core/templates/templateMatching'
 import { publicDataUserFromParts } from '@core/data/publicDataUser'
 import { normalizeDataTableFields } from '@core/data/fields'
-import { readFeaturedMediaCell, readMediaCellIds, readRepeaterCell } from '@core/data/cells'
-import type { DataField, DataRowCells, RepeaterItemField } from '@core/data/schemas'
+import { readFeaturedMediaCell } from '@core/data/cells'
+import type { DataField, DataRowCells } from '@core/data/schemas'
+import { collectMediaIds, resolveMediaIdsToPaths, resolvedMediaOverlay } from './dataRowsMedia'
 
 // ---------------------------------------------------------------------------
 // Internal SQL row shape
@@ -55,11 +58,6 @@ interface PublishedDataRowSqlRow {
   updated_at: Date | string
 }
 
-interface MediaAssetRow {
-  id: string
-  public_path: string
-}
-
 interface DataTableProjectionRow {
   kind: string
   fields_json: unknown
@@ -84,117 +82,6 @@ const ALLOWED_ORDER_BY: ReadonlySet<OrderColumn> = new Set([
  */
 function positionalParam(db: LoopSourceDb, index: number): string {
   return db.dialect === 'postgres' ? `$${index}` : '?'
-}
-
-// ---------------------------------------------------------------------------
-// Media path resolution
-//
-// Media ids live inside cells_json, not as SQL columns — the built-in
-// `featuredMedia` cell plus every user-defined `media` field. We extract the
-// ids from each row's cells in TypeScript, deduplicate the set, and resolve
-// all unique ids with a SINGLE batched IN-query. One round trip regardless of
-// how many rows (or media fields) the page slice returned.
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve a set of media asset ids to their public_path values in one query.
- * Uses db.unsafe with dialect-appropriate positional placeholders so the
- * same code works on both Postgres ($1, $2, …) and SQLite (?, ?, …).
- * Ids absent from the database are absent from the returned map.
- */
-export async function resolveMediaIdsToPaths(
-  db: LoopSourceDb,
-  ids: Iterable<string>,
-): Promise<Map<string, string>> {
-  const idList = [...new Set(ids)]
-  const pathMap = new Map<string, string>()
-  if (idList.length === 0) return pathMap
-  const placeholders = idList.map((_, i) => positionalParam(db, i + 1)).join(', ')
-  const { rows } = await db.unsafe<MediaAssetRow>(
-    `select id, public_path
-     from media_assets
-     where id in (${placeholders}) and deleted_at is null`,
-    idList,
-  )
-  for (const row of rows) pathMap.set(row.id, row.public_path)
-  return pathMap
-}
-
-type MediaProjectionField = DataField | RepeaterItemField
-
-function collectFieldMediaIds(
-  cells: DataRowCells,
-  fields: readonly MediaProjectionField[],
-  ids: string[],
-): void {
-  for (const field of fields) {
-    if (field.type === 'media') {
-      ids.push(...readMediaCellIds(cells, field.id))
-      continue
-    }
-    if (field.type !== 'repeater') continue
-    for (const item of readRepeaterCell(cells, field.id)) {
-      collectFieldMediaIds(item.cells, field.fields, ids)
-    }
-  }
-}
-
-/**
- * Collect every media id referenced by a page of rows: the built-in
- * `featuredMedia` cell plus every schema-declared media field. Repeater media
- * is traversed recursively, and multi-value cells contribute every id while
- * still resolving through one batched query.
- */
-function collectMediaIds(
-  rows: Array<{ cells_json: Record<string, unknown> }>,
-  fields: readonly DataField[],
-): string[] {
-  const ids: string[] = []
-  for (const row of rows) {
-    const cells = row.cells_json as DataRowCells
-    const featured = readFeaturedMediaCell(cells)
-    if (featured) ids.push(featured)
-    collectFieldMediaIds(cells, fields, ids)
-  }
-  return ids
-}
-
-/**
- * Resolve schema-declared media ids without changing collection cardinality:
- * scalar media becomes a public path (or null), multi-media stays an ordered
- * array of resolvable public paths, and repeater items keep their `{ id, cells }`
- * shape while media inside `cells` is projected recursively.
- */
-function resolvedMediaOverlay(
-  cells: DataRowCells,
-  fields: readonly MediaProjectionField[],
-  mediaPathMap: Map<string, string>,
-): DataRowCells {
-  const overlay: DataRowCells = {}
-  for (const field of fields) {
-    if (field.type === 'media') {
-      const ids = readMediaCellIds(cells, field.id)
-      if (field.allowMultiple === true) {
-        overlay[field.id] = ids.flatMap((id) => {
-          const path = mediaPathMap.get(id)
-          return path ? [path] : []
-        })
-      } else {
-        const id = ids[0]
-        overlay[field.id] = id ? (mediaPathMap.get(id) ?? null) : null
-      }
-      continue
-    }
-    if (field.type !== 'repeater') continue
-    overlay[field.id] = readRepeaterCell(cells, field.id).map((item) => ({
-      ...item,
-      cells: {
-        ...item.cells,
-        ...resolvedMediaOverlay(item.cells, field.fields, mediaPathMap),
-      },
-    }))
-  }
-  return overlay
 }
 
 // ---------------------------------------------------------------------------
@@ -294,16 +181,30 @@ const POST_TYPE_ORDER_COLUMN: Record<OrderColumn, string> = {
 
 async function fetchPage(
   db: LoopSourceDb,
-  tableId: string,
   orderBy: OrderColumn,
   direction: 'asc' | 'desc',
-  limit: number,
-  offset: number,
+  opts: { tableId: string; limit: number; offset: number; filter: CellFilter | null; orderCell: { field: string; numeric: boolean } | null },
 ): Promise<PublishedDataRowSqlRow[]> {
-  const orderColumn = POST_TYPE_ORDER_COLUMN[orderBy]
+  const { tableId, limit, offset, filter, orderCell } = opts
+  const column = 'data_row_versions.cells_json'
+  // SQLite binds `?` by POSITION IN THE TEXT, so the parameter list must follow
+  // the clause order: tableId, the cell condition (WHERE), the ordering cell
+  // (ORDER BY), then limit/offset. Postgres indices are numbered to match.
+  const cell = filter
+    ? cellFilterSql({ filter, dialect: db.dialect, column, nextParamIndex: 2 })
+    : null
+  const cellParams = cell?.params ?? []
+  const order = orderCell
+    ? cellOrderSql({ ...orderCell, dialect: db.dialect, column, paramIndex: 2 + cellParams.length })
+    : null
+  const orderColumn = order ? order.sql : POST_TYPE_ORDER_COLUMN[orderBy]
+  const orderParams = order?.params ?? []
+  const before = cellParams.length + orderParams.length
+  const limitParam = positionalParam(db, 2 + before)
+  const offsetParam = positionalParam(db, 3 + before)
   const { rows } = await db.unsafe<PublishedDataRowSqlRow>(
     `select data_row_versions.id as version_id,
-            data_rows.id as row_id,
+            data_rows.logical_id as row_id,
             data_rows.table_id,
             data_tables.slug as table_slug,
             data_tables.kind as table_kind,
@@ -333,9 +234,10 @@ async function fetchPage(
        and data_rows.status = 'published'
        and data_rows.deleted_at is null
        and data_tables.deleted_at is null
+       ${cell ? `and ${cell.sql}` : ''}
      order by ${orderColumn} ${direction}, data_row_versions.id ${direction}
-     limit ${positionalParam(db, 2)} offset ${positionalParam(db, 3)}`,
-    [tableId, limit, offset],
+     limit ${limitParam} offset ${offsetParam}`,
+    [tableId, ...cellParams, ...orderParams, limit, offset],
   )
   return rows
 }
@@ -437,20 +339,40 @@ const DATA_KIND_ORDER_COLUMN: Record<'createdAt' | 'updatedAt' | 'slug', string>
 
 async function fetchDataKindPage(
   db: LoopSourceDb,
-  tableId: string,
   orderBy: OrderColumn,
   direction: 'asc' | 'desc',
-  limit: number,
-  offset: number,
+  opts: {
+    tableId: string
+    limit: number
+    offset: number
+    filter: CellFilter | null
+    orderCell: { field: string; numeric: boolean } | null
+    /** Post-type drafts (a branch): skip rows explicitly taken offline. */
+    excludeUnpublished: boolean
+  },
 ): Promise<DataKindRowSqlRow[]> {
+  const { tableId, limit, offset, filter, orderCell, excludeUnpublished } = opts
   const sortKey: 'createdAt' | 'updatedAt' | 'slug' =
     orderBy === 'updatedAt' ? 'updatedAt' : orderBy === 'slug' ? 'slug' : 'createdAt'
-  const orderColumn = DATA_KIND_ORDER_COLUMN[sortKey]
+  const column = 'data_rows.cells_json'
+  // Parameter order follows the clause order — see `fetchPage`.
+  const cell = filter
+    ? cellFilterSql({ filter, dialect: db.dialect, column, nextParamIndex: 2 })
+    : null
+  const cellParams = cell?.params ?? []
+  const order = orderCell
+    ? cellOrderSql({ ...orderCell, dialect: db.dialect, column, paramIndex: 2 + cellParams.length })
+    : null
+  const orderColumn = order ? order.sql : DATA_KIND_ORDER_COLUMN[sortKey]
+  const orderParams = order?.params ?? []
+  const before = cellParams.length + orderParams.length
+  const limitParam = positionalParam(db, 2 + before)
+  const offsetParam = positionalParam(db, 3 + before)
 
   // Same safety contract as `fetchPage`: the ORDER BY text comes only from
   // the closed map above; every runtime value is a positional parameter.
   const { rows } = await db.unsafe<DataKindRowSqlRow>(
-    `select data_rows.id as row_id,
+    `select data_rows.logical_id as row_id,
             data_rows.table_id,
             data_tables.slug as table_slug,
             data_tables.route_base as table_route_base,
@@ -469,9 +391,11 @@ async function fetchDataKindPage(
      where data_rows.table_id = ${positionalParam(db, 1)}
        and data_rows.deleted_at is null
        and data_tables.deleted_at is null
+       ${excludeUnpublished ? "and data_rows.status <> 'unpublished'" : ''}
+       ${cell ? `and ${cell.sql}` : ''}
      order by ${orderColumn} ${direction}, data_rows.id ${direction}
-     limit ${positionalParam(db, 2)} offset ${positionalParam(db, 3)}`,
-    [tableId, limit, offset],
+     limit ${limitParam} offset ${offsetParam}`,
+    [tableId, ...cellParams, ...orderParams, limit, offset],
   )
   return rows
 }
@@ -498,9 +422,18 @@ export async function fetchPublishedDataRowItems(
     direction: 'asc' | 'desc'
     limit: number
     offset: number
+    /** Optional condition on one of the row's own cells. */
+    cellFilter?: CellFilter | null
+    /**
+     * Read post-type rows as DRAFTS instead of through their published
+     * versions — a branch has no versions (publishing is main-only), so its
+     * loops show what the branch would publish.
+     */
+    drafts?: boolean
   },
 ): Promise<LoopFetchResult> {
   if (!opts.tableId) return { items: [], totalItems: 0 }
+  const cellFilter = opts.cellFilter ?? null
 
   const { rows: tableRows } = await db<DataTableProjectionRow>`
     select kind, fields_json
@@ -513,24 +446,46 @@ export async function fetchPublishedDataRowItems(
   if (!table) return { items: [], totalItems: 0 }
   const fields = normalizeDataTableFields(table.fields_json)
 
+  // `orderBy` is either one of the whitelisted columns or `cell:<fieldId>`,
+  // in which case the sort runs on the row's own cell (the field name binds
+  // as a parameter, so nothing reaches the SQL text).
+  const cellOrder = parseCellOrder(opts.orderBy)
+  const orderCell = cellOrder ? {
+    field: cellOrder.field,
+    numeric: fields.some((field) => field.id === cellOrder.field && field.type === 'number'),
+  } : null
   const orderBy: OrderColumn = ALLOWED_ORDER_BY.has(opts.orderBy as OrderColumn)
     ? (opts.orderBy as OrderColumn)
     : 'publishedAt'
   const direction: 'asc' | 'desc' = opts.direction === 'asc' ? 'asc' : 'desc'
 
-  if (table.kind === 'data') {
-    const { rows: countRows } = await db<{ total: number }>`
-      select count(*) as total
-      from data_rows
-      where table_id = ${opts.tableId}
-        and deleted_at is null
-    `
+  const excludeUnpublished = table.kind !== 'data' && opts.drafts === true
+  if (table.kind === 'data' || opts.drafts) {
+    // The count must apply the same condition, or pagination advertises rows
+    // the page query filters out.
+    const dataCountCell = cellFilter
+      ? cellFilterSql({ filter: cellFilter, dialect: db.dialect, column: 'data_rows.cells_json', nextParamIndex: 2 })
+      : null
+    const { rows: countRows } = await db.unsafe<{ total: number }>(
+      `select count(*) as total
+       from data_rows
+       where data_rows.table_id = ${positionalParam(db, 1)}
+         and data_rows.deleted_at is null
+         ${excludeUnpublished ? "and data_rows.status <> 'unpublished'" : ''}
+         ${dataCountCell ? `and ${dataCountCell.sql}` : ''}`,
+      [opts.tableId, ...(dataCountCell?.params ?? [])],
+    )
     const totalItems = Number(countRows[0]?.total ?? 0)
     if (totalItems === 0) return { items: [], totalItems: 0 }
 
-    const sqlRows = await fetchDataKindPage(
-      db, opts.tableId, orderBy, direction, opts.limit, opts.offset,
-    )
+    const sqlRows = await fetchDataKindPage(db, orderBy, direction, {
+      tableId: opts.tableId,
+      limit: opts.limit,
+      offset: opts.offset,
+      filter: cellFilter,
+      orderCell,
+      excludeUnpublished,
+    })
     const mediaPathMap = await resolveMediaIdsToPaths(db, collectMediaIds(sqlRows, fields))
     return {
       items: sqlRows.map((row) => dataKindRowToLoopItem(row, mediaPathMap, fields)),
@@ -539,18 +494,29 @@ export async function fetchPublishedDataRowItems(
   }
 
   // Post-type path (default): only published rows, joined to active version.
-  const { rows: countRows } = await db<{ total: number }>`
-    select count(*) as total
-    from data_rows
-    join data_row_versions on data_row_versions.id = data_rows.active_version_id
-    where data_rows.table_id = ${opts.tableId}
-      and data_rows.status = 'published'
-      and data_rows.deleted_at is null
-  `
+  const postCountCell = cellFilter
+    ? cellFilterSql({ filter: cellFilter, dialect: db.dialect, column: 'data_row_versions.cells_json', nextParamIndex: 2 })
+    : null
+  const { rows: countRows } = await db.unsafe<{ total: number }>(
+    `select count(*) as total
+     from data_rows
+     join data_row_versions on data_row_versions.id = data_rows.active_version_id
+     where data_rows.table_id = ${positionalParam(db, 1)}
+       and data_rows.status = 'published'
+       and data_rows.deleted_at is null
+       ${postCountCell ? `and ${postCountCell.sql}` : ''}`,
+    [opts.tableId, ...(postCountCell?.params ?? [])],
+  )
   const totalItems = Number(countRows[0]?.total ?? 0)
   if (totalItems === 0) return { items: [], totalItems: 0 }
 
-  const sqlRows = await fetchPage(db, opts.tableId, orderBy, direction, opts.limit, opts.offset)
+  const sqlRows = await fetchPage(db, orderBy, direction, {
+    tableId: opts.tableId,
+    limit: opts.limit,
+    offset: opts.offset,
+    filter: cellFilter,
+    orderCell,
+  })
   const mediaPathMap = await resolveMediaIdsToPaths(db, collectMediaIds(sqlRows, fields))
 
   return {
@@ -562,6 +528,18 @@ export async function fetchPublishedDataRowItems(
 // ---------------------------------------------------------------------------
 // Source export
 // ---------------------------------------------------------------------------
+
+/** The system table whose rows are the site's pages. */
+const PAGES_TABLE_ID = 'pages'
+/** Upper bound when the Pages table is read whole to filter by access. */
+const MAX_PAGES_LISTED = 2000
+
+/** A page's stored access rule is configuration, not content to bind to. */
+function withoutAccessRule(item: LoopItem): LoopItem {
+  if (!('access' in item.fields)) return item
+  const { access: _access, ...fields } = item.fields
+  return { ...item, fields }
+}
 
 export const DataRowsSource: LoopEntitySource = {
   id: 'data.rows',
@@ -577,8 +555,34 @@ export const DataRowsSource: LoopEntitySource = {
       // valid when the source is registered before the table list is loaded.
       options: [],
     },
+    // Optional condition on one of the row's own cells: the difference
+    // between "the newest three" and "the three marked featured". Field
+    // options are populated per selected table by the Properties Panel.
+    cellField: {
+      type: 'select',
+      label: 'Filter by',
+      options: [],
+    },
+    cellOperator: {
+      type: 'select',
+      label: 'Condition',
+      options: [
+        { label: 'is', value: 'is' },
+        { label: 'is not', value: 'isNot' },
+        { label: 'is checked', value: 'isTrue' },
+        { label: 'is unchecked', value: 'isFalse' },
+        { label: 'has any value', value: 'isSet' },
+        { label: 'has no value', value: 'isEmpty' },
+      ],
+    },
+    cellValue: {
+      type: 'text',
+      label: 'Value',
+    },
   },
 
+  // Newest first unless the author picks otherwise.
+  defaultDirection: 'desc',
   orderByOptions: [
     { id: 'publishedAt', label: 'Published date' },
     { id: 'createdAt', label: 'Created date' },
@@ -606,22 +610,42 @@ export const DataRowsSource: LoopEntitySource = {
   ],
 
   async fetch(ctx): Promise<LoopFetchResult> {
-    return fetchPublishedDataRowItems(ctx.db, {
-      tableId: typeof ctx.filters.tableId === 'string' ? ctx.filters.tableId : '',
+    // The loop stores the table's logical id; the SQL below addresses the
+    // physical table row of the branch being rendered.
+    const logicalTableId = typeof ctx.filters.tableId === 'string' ? ctx.filters.tableId : ''
+    // A table's access rule covers all of its rows: a visitor who may not
+    // open its entries does not get them listed either.
+    if (ctx.closed?.tableIds.has(logicalTableId)) return { items: [], totalItems: 0 }
+    const asVisitor = ctx.openTableIds !== undefined && !ctx.openTableIds.has(logicalTableId)
+    if (asVisitor && !ctx.publicTableIds?.has(logicalTableId)) return { items: [], totalItems: 0 }
+    // A logical id never holds the branch separator. One that does would
+    // name another branch's table directly, past the branch being rendered
+    // and past the closed list above.
+    if (logicalTableId.includes(':')) return { items: [], totalItems: 0 }
+    const query = {
+      tableId: logicalTableId ? physicalId(asVisitor ? MAIN_BRANCH_ID : (ctx.branchId ?? MAIN_BRANCH_ID), logicalTableId) : '',
+      drafts: !asVisitor && (ctx.drafts ?? (ctx.branchId ?? MAIN_BRANCH_ID) !== MAIN_BRANCH_ID),
       orderBy: ctx.orderBy,
       direction: ctx.direction,
-      limit: ctx.limit,
-      offset: ctx.offset,
-    })
-  },
-
-  preview() {
-    // Editor-side preview is handled by the canvas via `useLoopPreviewItems`:
-    // it first calls the admin endpoint `/data/tables/:id/loop-preview` to
-    // fetch real published rows via `fetchPublishedDataRowItems` (this file),
-    // and falls back to synthetic preview items from `dataTablePreviewToLoopItem`
-    // when there are no published rows. This source's synchronous `preview()`
-    // returns [] so no synthetic placeholder data leaks from the server source.
-    return []
+      cellFilter: parseCellFilter(ctx.filters),
+    }
+    // Rows of the Pages table are pages, and each has its own access rule.
+    // Leave out the ones this visitor may not open. A site has few pages, so
+    // the whole list is read, filtered, then sliced: the total and the page
+    // window both describe what the visitor can actually see.
+    if (logicalTableId !== PAGES_TABLE_ID) {
+      return fetchPublishedDataRowItems(ctx.db, { ...query, limit: ctx.limit, offset: ctx.offset })
+    }
+    const closedSlugs = ctx.closed?.pageSlugs
+    if (!closedSlugs || closedSlugs.size === 0) {
+      const result = await fetchPublishedDataRowItems(ctx.db, { ...query, limit: ctx.limit, offset: ctx.offset })
+      return { ...result, items: result.items.map(withoutAccessRule) }
+    }
+    const all = await fetchPublishedDataRowItems(ctx.db, { ...query, limit: MAX_PAGES_LISTED, offset: 0 })
+    const open = all.items.filter((item) => !closedSlugs.has(String(item.fields.slug ?? '')))
+    return {
+      items: open.slice(ctx.offset, ctx.offset + ctx.limit).map(withoutAccessRule),
+      totalItems: open.length,
+    }
   },
 }

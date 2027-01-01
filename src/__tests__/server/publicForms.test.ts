@@ -10,6 +10,9 @@ import {
 } from '../../../server/forms/challenge'
 import { publicFormPerFormRateLimit, publicFormPerIpRateLimit } from '../../../server/forms/rateLimit'
 import { configurePublicOrigins, resetPublicOrigins, stampSocketIp } from '../../../server/auth/security'
+import { hookBus } from '@core/plugins/hookBus'
+import { parsePluginManifest } from '@core/plugins/manifest'
+import { hostPlugins } from '../../../server/plugins/host/registry'
 import { createFakeDb } from './dbTestFake'
 import type { PublishedPageSnapshot } from '../../../server/repositories/publish'
 
@@ -97,6 +100,7 @@ interface FakeTableRow {
 
 const newsletterTableRow: FakeTableRow = {
   id: 'newsletter_submissions',
+  logical_id: 'newsletter_submissions',
   name: 'Newsletter submissions',
   slug: 'newsletter-submissions',
   kind: 'data',
@@ -132,7 +136,7 @@ function makeDb(options: {
         rowCount: 1,
       }
     }
-    if (sql.startsWith('select id, name, slug, kind, route_base')) {
+    if (sql.startsWith('select logical_id, name, slug, kind, route_base')) {
       const row = tableRows[String(params[0])]
       if (!row) return { rows: [], rowCount: 0 }
       return {
@@ -149,17 +153,25 @@ function makeDb(options: {
     if (sql.startsWith('insert into data_rows')) {
       createdRows.push({
         id: params[0],
-        table_id: params[1],
-        cells_json: params[2],
-        slug: params[3],
-        status: params[4],
-        author_user_id: params[5],
-        created_by_user_id: params[6],
-        updated_by_user_id: params[7],
+        logical_id: params[0],
+        table_id: params[2],
+        cells_json: params[3],
+        slug: params[4],
+        status: params[5],
+        author_user_id: params[6],
+        created_by_user_id: params[7],
+        updated_by_user_id: params[8],
       })
-      return { rows: [{ id: params[0] }], rowCount: 1 }
+      return { rows: [{ logical_id: params[0] }], rowCount: 1 }
     }
-    if (sql.startsWith('select data_rows.id') && sql.includes('from data_rows')) {
+    if (sql.startsWith('select data_tables.slug')) {
+      const row = createdRows.find((candidate) => candidate.id === params[0])
+      const table = row ? tableRows[String(row.table_id)] : undefined
+      return table
+        ? { rows: [{ slug: table.slug, created_by_plugin_id: null }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+    }
+    if (sql.startsWith('select data_rows.logical_id') && sql.includes('from data_rows')) {
       const row = createdRows.find((candidate) => candidate.id === params[0])
       if (!row) return { rows: [], rowCount: 0 }
       return {
@@ -220,6 +232,8 @@ function pageToken(): string {
 describe('public CMS-native form endpoint', () => {
   afterEach(() => {
     resetPublicOrigins()
+    hookBus.reset()
+    hostPlugins.delete('test.notifications')
   })
 
   it('router owns public form challenge URLs before public-route/setup fallthrough', async () => {
@@ -317,6 +331,8 @@ describe('public CMS-native form endpoint', () => {
     const challengeBody = await readJson(challenge!)
     expect(typeof challengeBody.token).toBe('string')
     expect(typeof challengeBody.challenge).toBe('string')
+    expect(challengeBody.minSubmitSeconds).toBe(0)
+    expect(challengeBody.expiresInSeconds).toBe(300)
 
     const submit = await handlePublicFormRequest(
       makeRequest('/_instatic/form/submit', {
@@ -409,11 +425,37 @@ describe('public CMS-native form endpoint', () => {
     })).toBeNull()
   })
 
-  it('creates a data row for a valid challenged submission', async () => {
+  it('creates a data row and emits its content event for a valid challenged submission', async () => {
     resetPublicFormChallenges()
     publicFormPerIpRateLimit.reset('unknown')
     publicFormPerFormRateLimit.reset('unknown|newsletter')
     const { db, createdRows } = makeDb()
+    const createdEvents: unknown[] = []
+    // Entry events reach only a plugin whose content access covers the table.
+    hostPlugins.set('test.notifications', {
+      manifest: {
+        ...parsePluginManifest({
+          id: 'test.notifications',
+          name: 'Notifications',
+          version: '1.0.0',
+          apiVersion: 1,
+          permissions: ['cms.hooks', 'cms.content.read'],
+          contentAccess: [{ table: 'newsletter-submissions', modes: ['read'] }],
+        }),
+        grantedPermissions: ['cms.hooks', 'cms.content.read'],
+      },
+      assetRootPath: '',
+      routes: new Map(),
+      hookListeners: [],
+      hookFilters: [],
+      loopSources: [],
+      mediaAdapters: [],
+      mediaUrlTransformers: [],
+      inflightFetches: new Map(),
+    })
+    hookBus.on('test.notifications', 'content.entry.created', (payload) => {
+      createdEvents.push(payload)
+    })
     const challengeResponse = await handlePublicFormRequest(
       makeRequest('/_instatic/form/challenge', { formId: 'newsletter', pageId: 'page-home', pageToken: pageToken() }),
       db,
@@ -437,9 +479,14 @@ describe('public CMS-native form endpoint', () => {
     expect(createdRows).toHaveLength(1)
     expect(createdRows[0].table_id).toBe('newsletter_submissions')
     expect(createdRows[0].cells_json).toEqual({ email: 'ai@example.com' })
+    expect(createdEvents).toEqual([{
+      tableSlug: 'newsletter-submissions',
+      entryId: createdRows[0].id,
+      actor: { kind: 'system' },
+    }])
   })
 
-  it('rejects oversized submit payloads before consuming form rate-limit quota', async () => {
+  it('charges the IP rate limit before reading oversized submit payloads', async () => {
     resetPublicFormChallenges()
     publicFormPerIpRateLimit.reset('203.0.113.22')
     publicFormPerFormRateLimit.reset('203.0.113.22|newsletter')
@@ -460,7 +507,7 @@ describe('public CMS-native form endpoint', () => {
     expect(response?.status).toBe(413)
 
     const allowedAfterOversize = publicFormPerIpRateLimit.consume('203.0.113.22')
-    expect(allowedAfterOversize.remaining).toBe(59)
+    expect(allowedAfterOversize.remaining).toBe(58)
     publicFormPerIpRateLimit.reset('203.0.113.22')
   })
 

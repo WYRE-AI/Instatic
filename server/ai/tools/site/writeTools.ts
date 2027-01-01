@@ -44,6 +44,7 @@ import {
   RenamePageInputSchema,
   DuplicatePageInputSchema,
   SetPageTemplateInputSchema,
+  SetPageSeoInputSchema,
   ClearPageTemplateInputSchema,
   SetColorTokensInputSchema,
   SetFontTokensInputSchema,
@@ -58,15 +59,14 @@ import type { AiTool } from '../types'
 // Capability requirements (ANY-OF) — mirror the editor's change-class model
 // (structure / content / style — see server/writePolicy/siteDiff.ts and the
 // `site.structure.edit` gate on PUT /admin/api/cms/pages). Selection-time
-// gating only: persistence is independently re-validated server-side.
-// `site_get_node_html`, `site_read_document`, `site_open_document`, and `site_render_snapshot` are
-// reads/orientation tools backed by the browser snapshot and stay ungated
-// beyond the toolset's own write/read split.
+// gating only: persistence is independently re-validated server-side, and over
+// MCP `server/ai/mcp/siteAuthorization.ts` also checks the input of the tools
+// that can make more than one kind of change. The reads need `site.read`.
 // ---------------------------------------------------------------------------
 
 const SITE_STRUCTURE_CAPS: readonly CoreCapability[] = ['site.structure.edit']
 
-// Prop/label edits are the copy-editor surface; a structural editor may make
+// Prop edits are the copy-editor surface; a structural editor may make
 // them too.
 const SITE_CONTENT_CAPS: readonly CoreCapability[] = [
   'site.content.edit',
@@ -85,7 +85,7 @@ const insertHtmlTool: AiTool = {
   execution: 'browser',
   requiredCapabilities: SITE_STRUCTURE_CAPS,
   description:
-    'Insert semantic HTML as a subtree of editable nodes under an existing parent. Write structure as HTML (<section>, <h1>, <a>, <button>, <img>, <ul>, ...) and style it with CSS in the same call: put a <style> block in the HTML and/or class= attributes. Custom importer markers: <instatic-loop data-source-id="…" ...> creates a real Loop node (call site_list_loop_sources first for source/table ids and {currentEntry.*} tokens; never place the loop inside a <table>, <tbody> or <tr> — HTML parsing moves it out of the table and leaves its rows behind, publishing one blank row. Wrap the whole <table> in the loop, or use a list); <instatic-outlet data-tag="div"> creates a neutral template content outlet. On PAGE routes the outlet element is not rendered at all — the page content is spliced in at its position — so wrap the outlet in <main> yourself if pages should have a main landmark. data-tag only takes effect on ENTRY routes, where the outlet stays and wraps the entry body (use data-custom-tag for a safe custom element). The importer parses every rule — a bare `.foo {}` selector becomes a reusable Selectors-panel class bound to class="foo"; any other selector (`.hero a`, `a:hover`, `nav > li`) becomes an ambient rule. Inline style= attributes land on the node\'s inline styles. To author or edit CSS on its own — pseudo/hover/descendant selectors, or restyling existing rules — use the dedicated site_apply_css tool instead (site_insert_html is for inserting structure). Returns `nodeIds` (the inserted roots) and `created` — every inserted node as { id, moduleId, classes } — so you can target a nested node (e.g. the wrapper you just added) without re-reading the whole tree.',
+    'Insert semantic HTML as a subtree of editable nodes under an existing parent. Write structure as HTML (<section>, <h1>, <a>, <button>, <img>, <ul>, ...) and style it with CSS in the same call: put a <style> block in the HTML and/or class= attributes. Custom importer markers: <instatic-loop data-source-id="…" ...> creates a real Loop node (call site_list_loop_sources first for source/table ids and {currentEntry.*} tokens; never place the loop inside a <table>, <tbody> or <tr> — HTML parsing moves it out of the table and leaves its rows behind, publishing one blank row. Wrap the whole <table> in the loop, or use a list); <instatic-outlet data-tag="div"> creates a neutral template content outlet. On PAGE routes an unstyled outlet element is not rendered — the page content is spliced in at its position — so wrap the outlet in <main> yourself if pages should have a main landmark (an outlet with its own class, style or attribute is rendered as its tag around the page content). data-tag only takes effect on ENTRY routes, where the outlet stays and wraps the entry body (use data-custom-tag for a safe custom element). The importer parses every rule — a bare `.foo {}` selector becomes a reusable Selectors-panel class bound to class="foo"; any other selector (`.hero a`, `a:hover`, `nav > li`) becomes an ambient rule. Inline style= attributes land on the node\'s inline styles. To author or edit CSS on its own — pseudo/hover/descendant selectors, or restyling existing rules — use the dedicated site_apply_css tool instead (site_insert_html is for inserting structure). Returns `nodeIds` (the inserted roots) and `created` — every inserted node as { id, moduleId, classes } — so you can target a nested node (e.g. the wrapper you just added) without re-reading the whole tree. `warnings` lists anything the importer dropped or ignored: <script> and on* handlers (write a code asset instead), and <link>/<meta>/<title> head elements, which are not page nodes (set them with site_set_page_seo). A payload made only of those is rejected with an error naming them.',
   inputSchema: InsertHtmlInputSchema,
 }
 
@@ -93,6 +93,7 @@ const getNodeHtmlTool: AiTool = {
   name: 'site_get_node_html',
   scope: 'site',
   execution: 'browser',
+  requiredCapabilities: ['site.read'],
   description:
     'Return the current HTML the published page would emit for a node subtree. Use before site_replace_node_html to read existing structure.',
   inputSchema: GetNodeHtmlInputSchema,
@@ -124,7 +125,7 @@ const replaceNodeHtmlTool: AiTool = {
   execution: 'browser',
   requiredCapabilities: SITE_STRUCTURE_CAPS,
   description:
-    "Replace a node subtree's children with new HTML. The target node is preserved as the parent; its existing children are rebuilt from the HTML. Style with CSS exactly as in site_insert_html: a <style> block and/or class= attributes; bare `.foo` selectors become reusable classes, other selectors become ambient rules. Custom importer markers work here too: <instatic-loop data-source-id=\"…\" ...> creates a real Loop node and <instatic-outlet data-tag=\"div\"> creates a neutral template content outlet (omit data-tag only when the outlet should render as main). To author or edit CSS on its own (without rebuilding children), use the dedicated site_apply_css tool instead.",
+    "Replace a node subtree's children with new HTML. The target node is preserved as the parent; its existing children are rebuilt from the HTML. Style with CSS exactly as in site_insert_html: a <style> block and/or class= attributes; bare `.foo` selectors become reusable classes, other selectors become ambient rules. Custom importer markers work here too: <instatic-loop data-source-id=\"…\" ...> creates a real Loop node and <instatic-outlet data-tag=\"div\"> creates a neutral template content outlet (omit data-tag only when the outlet should render as main). To author or edit CSS on its own (without rebuilding children), use the dedicated site_apply_css tool instead. `warnings` lists anything the importer dropped or ignored (<script> and on* handlers, <link>/<meta>/<title> head elements), exactly as site_insert_html does.",
   inputSchema: ReplaceNodeHtmlInputSchema,
 }
 
@@ -148,7 +149,7 @@ const updateNodePropsTool: AiTool = {
   execution: 'browser',
   requiredCapabilities: SITE_CONTENT_CAPS,
   description:
-    'Shallow-merge a patch onto an existing node\'s props. `breakpointId` is only valid for props marked `breakpointOverridable` in the schema (rejected for content props like text/tag/src). For per-breakpoint visual variation use site_apply_css with an `@media` query, not this. Richtext props are auto-sanitised.',
+    'Shallow-merge a patch onto an existing node\'s props. A key the node\'s module does not have is refused with the list of its props and nothing is written; an HTML attribute the module has no prop for goes inside `htmlAttributes`. `breakpointId` is only valid for props marked `breakpointOverridable` in the schema (rejected for content props like text/tag/src). For per-breakpoint visual variation use site_apply_css with an `@media` query, not this. Richtext props are auto-sanitised.',
   inputSchema: UpdateNodePropsInputSchema,
 }
 
@@ -166,7 +167,7 @@ const renameNodeTool: AiTool = {
   name: 'site_rename_node',
   scope: 'site',
   execution: 'browser',
-  requiredCapabilities: SITE_CONTENT_CAPS,
+  requiredCapabilities: SITE_STRUCTURE_CAPS,
   description:
     "Set the node's display label in the DOM tree panel. Editor-only; doesn't affect rendered HTML.",
   inputSchema: RenameNodeInputSchema,
@@ -254,7 +255,7 @@ const patchCodeAssetTool: AiTool = {
   name: 'site_patch_code_asset',
   scope: 'site',
   execution: 'browser',
-  requiredCapabilities: SITE_STRUCTURE_CAPS,
+  requiredCapabilities: SITE_STYLE_CAPS,
   description:
     'Patch an existing script or stylesheet by exact text replacement. Requires the latest `expectedHash` from site_read_code_asset/site_list_code_assets to prevent stale edits. Each replacement must match exactly; if oldText occurs multiple times, either make oldText more specific or set replaceAll:true.',
   inputSchema: PatchCodeAssetInputSchema,
@@ -314,6 +315,16 @@ const duplicatePageTool: AiTool = {
   inputSchema: DuplicatePageInputSchema,
 }
 
+const setPageSeoTool: AiTool = {
+  name: 'site_set_page_seo',
+  scope: 'site',
+  execution: 'browser',
+  requiredCapabilities: SITE_STRUCTURE_CAPS,
+  description:
+    "Replace a page's <head> settings (`seo`): title override, description, canonical, robots, colorScheme, themeColors [{color, media?}], favicon {href, type?}, openGraph {type,url,siteName,title,description,image,imageAlt}, twitter {card,site,creator,title,description,image}, meta [{attribute:'name'|'property', name, content}] for extra tags, links [{rel, href, type?, title?, hreflang?, media?, sizes?, as?, crossorigin?}] (rel: alternate, preload, prefetch, preconnect, dns-prefetch, icon, apple-touch-icon, mask-icon, manifest, author, license, me, help, search), and jsonLd (array of JSON-LD text blocks). Pass the COMPLETE object: it replaces the page's current settings (read them from site_list_documents `seo`); `null` clears them. Empty title/description fall back to the site settings. On a post-type template the object is a pattern for every entry: text, URL and JSON-LD values accept {currentEntry.*} tokens, the entry's own SEO title/description win, a canonical without a token becomes each entry's permalink, and robots applies to all entries. Templates override global head settings for their matching routes. Page fields override template fields. Use {page.title} | {site.name} for a shared title pattern.",
+  inputSchema: SetPageSeoInputSchema,
+}
+
 // ---------------------------------------------------------------------------
 // Template write tools — convert a page to/from a CMS template.
 //
@@ -368,7 +379,7 @@ const setFontTokensTool: AiTool = {
   execution: 'browser',
   requiredCapabilities: SITE_STYLE_CAPS,
   description:
-    'Create or update FONT tokens — named typefaces referenced as `var(--<variable>)`. Pass `googleFamily` (e.g. "Inter") to install a new Google web font (downloads the files, then binds the token to it); `variants` defaults to ["400","700"] and `subsets` to ["latin"]. Pass `familyId` to reference an already-installed family. Pass neither for a fallback-only/system token. Create-or-update is keyed by `variable` (defaults from `name`). Prefer exactly one of `googleFamily` or `familyId`; if both are sent, `googleFamily` wins and the stale `familyId` is ignored.',
+    'Create or update FONT tokens — named typefaces referenced as `var(--<variable>)`. Pass `googleFamily` (e.g. "Inter") to install a new Google web font (downloads the files, then binds the token to it); `variants` defaults to ["400","700"] and `subsets` to ["latin"]. Pass `familyId` to reference an already-installed family. Pass neither for a fallback-only/system token. Create-or-update is keyed by `variable` (defaults from `name`). Prefer the role variables `font-heading`, `font-body` and `font-mono`: new sites start with them as fallback-only system stacks, so setting a typeface means updating the role token. Prefer exactly one of `googleFamily` or `familyId`; if both are sent, `googleFamily` wins and the stale `familyId` is ignored.',
   inputSchema: SetFontTokensInputSchema,
 }
 
@@ -400,6 +411,7 @@ const renderSnapshotTool: AiTool = {
   name: 'site_render_snapshot',
   scope: 'site',
   execution: 'browser',
+  requiredCapabilities: ['site.read'],
   description:
     "Inspect the rendered canvas. Returns viewport and node geometry, image-load status, overflow/visibility warnings, and key computed styles including color, background image/clip, and WebKit text-mask values. Those computed fields expose cascade failures such as a shorthand resetting `background-clip:text`; compare them with source CSS from site_read_document. When the provider supports image-bearing tool results, a screenshot is also attached. Pass any configured `breakpointId` to render a readiness-aware one-shot frame at that exact width, independent of collapsed/disabled frames or Live mode (defaults to active; unknown ids error). Pass `nodeId` to crop the document to that node while preserving its HTML/body/ancestor paint; omit it for the full page.",
   inputSchema: RenderSnapshotInputSchema,
@@ -431,6 +443,7 @@ export const siteWriteTools: AiTool[] = [
   addPageTool,
   deletePageTool,
   renamePageTool,
+  setPageSeoTool,
   duplicatePageTool,
   setPageTemplateTool,
   clearPageTemplateTool,

@@ -14,7 +14,7 @@ Three forms of rules:
 
 - Stored on `SiteShell.styleRules: Record<string, StyleRule>`.
 - Source-of-truth schema: `StyleRuleSchema` in `src/core/page-tree/styleRule.ts`.
-- Compiled to CSS by `classCss.ts` in the publisher; collected via `collectClassCSS(site)`.
+- Compiled to CSS by `classCss.ts` in the publisher; collected via `collectClassCSS(site, registry)` (the module registry supplies each placed module's `emittedClassNames`).
 - Each node references class-kind rules by id (`node.classIds: string[]`). Later ids in the array win in cascade order.
 - Selector UI surfaces display the rule's CSS selector (`styleRuleSelector(rule)`): canonical classes appear as `.<name>`, imported class rules retain their verbatim selector, and ambient rules also use their verbatim `selector` text.
 - Rule **name** is the class token for class-kind rules. For ambient rules, `selector` is the source of truth; user edits keep `name` aligned to the selector so old class-name-only UI paths cannot add an extra dot.
@@ -45,6 +45,7 @@ interface StyleRule {
   contextStylePriorities?: Record<string, Record<string, 'important'>>
   rawCss?:                 string                     // supported raw at-rule CSS, currently imported @keyframes
   generated?:              GeneratedClassMetadata    // framework-generated flags
+  origin?:                 { source: string; ordinal: number } // import provenance: stylesheet key + rule ordinal
   createdAt?:              number
   updatedAt?:              number
 }
@@ -56,6 +57,8 @@ interface StyleRule {
 - a **custom condition id** (from `site.conditions`, the reusable `@media`/`@container`/`@supports` registry) → the publisher emits that condition's `@`-prelude.
 
 `parseStyleRule` reads only the current `contextStyles` shape. Obsolete per-rule context fields are ignored rather than migrated.
+
+`origin` is stamped by Site Import (`buildAssetPlan`) on every rule parsed from a stylesheet: the source FileMap key (`styles/main.css`, or `index.html::inline` for a `<style>` block) and the rule's ordinal within it. It is the identity a re-import reconciles against — same origin **and** same selector means "this rule arriving again", which replaces the existing rule in place (id and `order` kept) instead of adding a duplicate. See `findReimportedStyleRule` in `src/admin/pages/site/store/slices/site/importLinking.ts`. User-authored rules have no `origin` and are never matched.
 
 `styles` and `contextStyles` are typed `Record<string, unknown>` at the persistence boundary — narrowing happens at the publisher's `bagToCSS` (`classCss.ts`). The WRITE API (class slice, framework generators) uses the typed `CSSPropertyBag` shape from `src/core/page-tree/cssPropertyBag.ts`.
 
@@ -173,7 +176,7 @@ All usage logic lives in `src/admin/pages/site/panels/selectorUsage.ts`.
 
 ## Compiling rules to CSS
 
-`collectClassCSS(site)` walks the style rule registry and emits CSS for each entry. Rules are sorted by `order` ascending so later, more-specific overrides appear later in source and win on equal specificity.
+`collectClassCSS(site, registry)` walks the style rule registry and emits CSS for each entry. Rules are sorted by `order` ascending so later, more-specific overrides appear later in source and win on equal specificity.
 
 ```text
 For each rule in registry (sorted by order):
@@ -408,7 +411,7 @@ Nodes that reference the rule by id keep working — only the rendered CSS outpu
   - `src/core/publisher/cssCollector.ts` — `collectClassCSS`
   - `src/admin/pages/site/cssStatePseudo.ts` — `SUPPORTED_PSEUDO_STATES`, `selectorStatePseudo`, `stripStatePseudos`, `splitSelectorList`; shared helpers for reasoning about state pseudo-classes in the editor
   - `src/admin/pages/site/panels/PropertiesPanel/selectorPickerModel.ts` — `deriveSelectorPickerModel`, `SelectorMatch`, `SelectorPillItem`, `SelectorSuggestionItem`; pure derivation layer for the unified selector picker including specificity sorting and inactive-pseudo logic
-  - `src/admin/pages/site/canvas/canvasClassCss.ts` — `generateCanvasClassCSS`, `generatePreviewClassCSS`, `generateForcedStateCSS`; thin canvas wrappers over the publisher's `generateClassCSS` / `createStyleRuleCssEmitter` (reset + fonts + framework preamble, forced-state selectors, identity memo)
+  - `src/admin/pages/site/canvas/canvasClassCss.ts` — `generateCanvasClassCSS`, `generatePreviewClassCSS`, `generateForcedStateCSS`; thin canvas wrappers over the publisher's `generateClassCSS` / `createStyleRuleCssEmitter` (reset + fonts + framework preamble, used framework utilities ahead of authored classes, forced-state selectors, identity memo)
   - `src/admin/pages/site/canvas/ClassStyleInjector.tsx` — manages three `<style>` elements per iframe: `mc-classes`, `mc-classes-preview`, `mc-classes-force-state`
   - `src/core/page-tree/styleRule.ts` — `classifySelectorCreateInput`; the shared classifier for selector creation surfaces
   - `src/admin/pages/site/store/styleRuleRename.ts` — `renameStyleRule`, `isValidCssSelector`; rename logic for both class-kind and ambient rules

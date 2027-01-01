@@ -22,18 +22,13 @@ import {
 } from 'react'
 import { EditorContent, useEditor } from '@tiptap/react'
 import type { Editor } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
 import { Placeholder } from '@tiptap/extensions'
-import { Table } from '@tiptap/extension-table'
-import { TableRow } from '@tiptap/extension-table-row'
-import { TableHeader } from '@tiptap/extension-table-header'
-import { TableCell } from '@tiptap/extension-table-cell'
-import { TextAlign } from '@tiptap/extension-text-align'
 import {
   markdownToProseMirrorDoc,
   proseMirrorDocToMarkdown,
 } from '@core/markdown/markdownDocument'
-import { MediaNode, type MediaAttributes } from './nodes/MediaNode'
+import type { MediaAttributes } from './nodes/MediaNode'
+import { bodyDocumentExtensions } from './bodyDocumentExtensions'
 import { MediaUploadPlaceholder } from './nodes/MediaUploadPlaceholder'
 import { useEditorMediaDrop } from './hooks/useEditorMediaDrop'
 import {
@@ -76,8 +71,14 @@ export interface TiptapBodyEditorProps {
    * Called when the user picks "Media" from the slash menu. The host
    * opens the media-picker modal; on confirm, it calls back into the
    * editor via `editorRef.insertMedia`.
+   *
+   * Omit it for a document that cannot hold media (an email template): the
+   * media items leave the slash and "+" menus and pasted or dropped files
+   * are not uploaded.
    */
-  onPickMedia: () => void
+  onPickMedia?: () => void
+  /** Accessible name of the editing surface. Defaults to the post body's. */
+  ariaLabel?: string
   /**
    * Called when the user picks "Data token" from the slash menu. The host
    * opens its data-binding dialog; on confirm, it calls
@@ -94,7 +95,9 @@ export function TiptapBodyEditor({
   onChange,
   onPickMedia,
   onInsertDataToken,
+  ariaLabel = 'Post body',
 }: TiptapBodyEditorProps) {
+  const mediaEnabled = onPickMedia !== undefined
   // Slash menu handle. Mounted as a portal; the SlashCommand extension's
   // `render()` lifecycle calls back into this handle to open / update /
   // close the menu in response to ProseMirror events.
@@ -107,7 +110,7 @@ export function TiptapBodyEditor({
   const externalActionRef = useRef<(action: SlashExternalAction) => void>(() => undefined)
   useEffect(() => {
     externalActionRef.current = (action) => {
-      if (action === 'media') onPickMedia()
+      if (action === 'media') onPickMedia?.()
       else if (action === 'dataToken') onInsertDataToken()
     }
   }, [onPickMedia, onInsertDataToken])
@@ -127,18 +130,7 @@ export function TiptapBodyEditor({
     immediatelyRender: false,
     editable: !readOnly,
     extensions: [
-      StarterKit.configure({
-        heading: { levels: [2, 3, 4] },
-        // The link extension's "open on click" handler is helpful in
-        // read-only mode; in the editor we leave the default which
-        // doesn't auto-navigate so the user can click into a link to
-        // place the caret.
-        link: {
-          openOnClick: false,
-          autolink: true,
-          linkOnPaste: true,
-        },
-      }),
+      ...bodyDocumentExtensions(),
       Placeholder.configure({
         placeholder: ({ node }) => {
           if (node.type.name === 'heading') return 'Heading'
@@ -146,27 +138,6 @@ export function TiptapBodyEditor({
         },
         showOnlyCurrent: true,
       }),
-      Table.configure({ resizable: true }),
-      TableRow,
-      TableHeader,
-      TableCell,
-      // Text alignment for paragraphs + headings. Markdown has no
-      // native alignment syntax, so alignment is a session-only
-      // affordance for v1 (resets on save+reload); persisting it would
-      // need inline HTML wrappers + a publisher CSS rule, both a
-      // separate follow-up.
-      //
-      // `defaultAlignment: null` matches the extension's own default so
-      // every existing doc loaded from markdown stays valid against
-      // the schema. Passing 'left' here was the cause of the test
-      // regression — the schema gained a required attr that the
-      // markdown parser doesn't populate, and PM rejected the doc.
-      TextAlign.configure({
-        types: ['paragraph', 'heading'],
-        alignments: ['left', 'center', 'right', 'justify'],
-        defaultAlignment: null,
-      }),
-      MediaNode,
       // Paste/drop placeholder + its cancel button wiring. The cancel
       // handler comes from the same hook that registers the editorProps
       // paste/drop handlers, so the X button on a placeholder NodeView
@@ -176,6 +147,7 @@ export function TiptapBodyEditor({
       }),
       SlashCommand.configure({
         onExternal: (action) => externalActionRef.current(action),
+        hiddenItemIds: mediaEnabled ? [] : ['media'],
         suggestion: {
           char: '/',
           startOfLine: false,
@@ -214,7 +186,7 @@ export function TiptapBodyEditor({
       attributes: {
         class: styles.proseSurface,
         spellcheck: 'true',
-        'aria-label': 'Post body',
+        'aria-label': ariaLabel,
         'data-testid': 'content-body-editor',
       },
       // Paste / drop handlers from `useEditorMediaDrop`: intercept files
@@ -222,8 +194,12 @@ export function TiptapBodyEditor({
       // progress placeholder at the drop position. Returns `false` for
       // non-media payloads so ProseMirror's default text-paste flow stays
       // intact.
-      handlePaste: mediaDrop.editorProps.handlePaste as never,
-      handleDrop: mediaDrop.editorProps.handleDrop as never,
+      ...(mediaEnabled
+        ? {
+            handlePaste: mediaDrop.editorProps.handlePaste as never,
+            handleDrop: mediaDrop.editorProps.handleDrop as never,
+          }
+        : {}),
     },
     onUpdate({ editor }) {
       onChange(proseMirrorDocToMarkdown(editor.getJSON()))
@@ -306,7 +282,7 @@ export function TiptapBodyEditor({
         <>
           <BodyBubbleMenu editor={editor} />
           <BodyFloatingMenu editor={editor} onPickMedia={onPickMedia} />
-          <MediaNodeToolbar editor={editor} onPickMedia={onPickMedia} />
+          {onPickMedia && <MediaNodeToolbar editor={editor} onPickMedia={onPickMedia} />}
         </>
       )}
       <BodySlashMenu handleRef={slashHandleRef} />

@@ -2,7 +2,7 @@
  * Per-widget dashboard data hooks.
  *
  * Each hook owns ONE network round-trip against a per-domain endpoint
- * (`/admin/api/cms/dashboard/<domain>`). The 6 hooks fire in parallel
+ * (`/admin/api/cms/dashboard/<domain>`). The widget hooks fire in parallel
  * when the dashboard mounts, and each widget unblocks AS ITS DATA
  * ARRIVES — the dashboard fills in progressively instead of stalling
  * on the slowest endpoint (the audit-events-driven Activity feed).
@@ -20,10 +20,13 @@
  *                                  range queries)
  *   • `useRecentActivityStats()`— Activity widget (a 50-row audit-events
  *                                  scan + projections; slowest)
+ *   • `useDomainStats()`       — Domain widget (configured public origin)
  *
  * Validation: each response is validated at the JSON boundary against the
  * TypeBox schema below via the canonical `apiRequest` (`@core/http`).
- * On any failure — non-OK status, abort, or a payload that doesn't match —
+ * Storage and Domain expose loading and error state. Storage includes an
+ * explicit permission message.
+ * Other hooks keep the existing behavior: on non-OK status or an invalid payload,
  * the hook keeps `null` (the widget keeps showing its skeleton, which is
  * better than throwing and blanking the dashboard). That swallow-on-failure
  * behaviour is `useAsyncResource`'s `swallowErrors` mode.
@@ -38,8 +41,9 @@
  * domain (none today) reuse one fetch.
  */
 import type { TSchema, TProperties } from '@sinclair/typebox'
+import { PublishLineupStatsSchema } from '@core/dashboard'
 import { Type, type Static } from '@core/utils/typeboxHelpers'
-import { apiRequest } from '@core/http'
+import { ApiError, apiRequest, isAbortError } from '@core/http'
 import { useAsyncResource } from '@admin/lib/useAsyncResource'
 
 // ---------------------------------------------------------------------------
@@ -83,22 +87,6 @@ const DashboardPluginRowSchema = looseObject({
 })
 export type DashboardPluginRow = Static<typeof DashboardPluginRowSchema>
 
-const DashboardPublishLineupRowSchema = looseObject({
-  id: Type.String(),
-  /** Public path (`/blog/sandbox-deep-dive`). */
-  path: Type.String(),
-  status: Type.Union([Type.Literal('scheduled'), Type.Literal('published'), Type.Literal('draft')]),
-  /**
-   * ISO datetime relevant to the status:
-   *   - scheduled → future scheduled_publish_at
-   *   - published → past published_at
-   *   - draft     → null
-   * The widget renders this as a relative-time label client-side.
-   */
-  at: Type.Union([Type.String(), Type.Null()]),
-})
-export type DashboardPublishLineupRow = Static<typeof DashboardPublishLineupRowSchema>
-
 const DashboardActivityActorSchema = looseObject({
   displayName: Type.String(),
   email: Type.String(),
@@ -116,14 +104,13 @@ const DashboardActivityEntrySchema = looseObject({
 })
 export type DashboardActivityEntry = Static<typeof DashboardActivityEntrySchema>
 
-const DashboardPagesStatsSchema = looseObject({
+export const DashboardPagesStatsSchema = looseObject({
   total: Type.Number(),
   published: Type.Number(),
   drafts: Type.Number(),
   scheduled: Type.Number(),
   deltaPublishedThisWeek: Type.Number(),
 })
-type DashboardPagesStats = Static<typeof DashboardPagesStatsSchema>
 
 const DashboardPostsStatsSchema = looseObject({
   total: Type.Number(),
@@ -131,14 +118,12 @@ const DashboardPostsStatsSchema = looseObject({
   scheduled: Type.Number(),
   daily28: Type.Array(Type.Number()),
 })
-type DashboardPostsStats = Static<typeof DashboardPostsStatsSchema>
 
 const DashboardMediaStatsSchema = looseObject({
   count: Type.Number(),
   totalBytes: Type.Number(),
   latestThumbs: Type.Array(DashboardMediaThumbSchema),
 })
-type DashboardMediaStats = Static<typeof DashboardMediaStatsSchema>
 
 const DashboardPluginsStatsSchema = looseObject({
   total: Type.Number(),
@@ -147,12 +132,6 @@ const DashboardPluginsStatsSchema = looseObject({
   errored: Type.Number(),
   rows: Type.Array(DashboardPluginRowSchema),
 })
-type DashboardPluginsStats = Static<typeof DashboardPluginsStatsSchema>
-
-const DashboardPublishLineupStatsSchema = looseObject({
-  rows: Type.Array(DashboardPublishLineupRowSchema),
-})
-type DashboardPublishLineupStats = Static<typeof DashboardPublishLineupStatsSchema>
 
 /**
  * Storage widget payload. Mirrors `StorageStats` on the server (see
@@ -180,33 +159,56 @@ type DashboardStorageStats = Static<typeof DashboardStorageStatsSchema>
 const DashboardActivityStatsSchema = looseObject({
   rows: Type.Array(DashboardActivityEntrySchema),
 })
-type DashboardActivityStats = Static<typeof DashboardActivityStatsSchema>
+
+const DashboardDomainStatsSchema = looseObject({
+  publicOrigin: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
+})
 
 // ---------------------------------------------------------------------------
 // Generic fetch hook factory
 // ---------------------------------------------------------------------------
 
 /**
- * Generic per-domain fetcher over {@link useAsyncResource}: TypeBox boundary
- * validation via `apiRequest`, abort-on-unmount, and `swallowErrors` so any
- * failure leaves the value `null` and the widget keeps its skeleton.
+ * One validated read of a dashboard endpoint. `useDashboardEndpoint` wraps it
+ * for the widgets; `useOnboardingState` calls it directly inside its own
+ * `Promise.allSettled` so the onboarding facts land in one round trip.
+ */
+export function fetchDashboardEndpoint<S extends TSchema>(
+  endpoint: string,
+  schema: S,
+  signal?: AbortSignal,
+): Promise<Static<S>> {
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  return apiRequest(`/admin/api/cms/dashboard/${endpoint}`, {
+    schema,
+    signal,
+    query: { tz: timeZone },
+  })
+}
+
+/**
+ * Per-domain fetcher over {@link useAsyncResource}: TypeBox boundary validation
+ * via `apiRequest` and abort-on-unmount. A failed read surfaces as `error`, so
+ * the widget shows a message with a Retry action instead of a skeleton that
+ * never resolves.
  *
  * Every request carries the viewer's IANA timezone (`tz`) so server readers
  * that bin timestamps per calendar day (the Posts histogram) bucket into the
  * operator's local day rather than UTC. Endpoints that don't bucket ignore it.
  */
-function useDashboardEndpoint<S extends TSchema>(endpoint: string, schema: S): Static<S> | null {
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  return useAsyncResource(
-    (signal) =>
-      apiRequest(`/admin/api/cms/dashboard/${endpoint}`, {
-        schema,
-        signal,
-        query: { tz: timeZone },
-      }),
-    [endpoint, schema, timeZone],
-    { swallowErrors: true },
-  ).data
+function useDashboardEndpoint<S extends TSchema>(endpoint: string, schema: S, what: string) {
+  return useAsyncResource<Static<S>>(
+    async (signal) => {
+      try {
+        return await fetchDashboardEndpoint(endpoint, schema, signal)
+      } catch (err) {
+        if (isAbortError(err)) throw err
+        // One plain sentence per tile, not the server's raw envelope text.
+        throw new Error(`Couldn’t load ${what}.`, { cause: err })
+      }
+    },
+    [endpoint, schema],
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -214,23 +216,23 @@ function useDashboardEndpoint<S extends TSchema>(endpoint: string, schema: S): S
 // ---------------------------------------------------------------------------
 
 /** Pages widget. Two cheap counts on `data_rows` for the system pages table. */
-export function usePagesStats(): DashboardPagesStats | null {
-  return useDashboardEndpoint('pages', DashboardPagesStatsSchema)
+export function usePagesStats() {
+  return useDashboardEndpoint('pages', DashboardPagesStatsSchema, 'pages')
 }
 
 /** Posts widget. One query per postType table + a 28-day histogram. */
-export function usePostsStats(): DashboardPostsStats | null {
-  return useDashboardEndpoint('posts', DashboardPostsStatsSchema)
+export function usePostsStats() {
+  return useDashboardEndpoint('posts', DashboardPostsStatsSchema, 'posts')
 }
 
 /** Media widget. Totals + 16 most-recent image thumbnails. */
-export function useMediaStats(): DashboardMediaStats | null {
-  return useDashboardEndpoint('media', DashboardMediaStatsSchema)
+export function useMediaStats() {
+  return useDashboardEndpoint('media', DashboardMediaStatsSchema, 'media')
 }
 
 /** Plugins widget. One scan of `installed_plugins`. */
-export function usePluginsStats(): DashboardPluginsStats | null {
-  return useDashboardEndpoint('plugins', DashboardPluginsStatsSchema)
+export function usePluginsStats() {
+  return useDashboardEndpoint('plugins', DashboardPluginsStatsSchema, 'plugins')
 }
 
 /**
@@ -238,16 +240,29 @@ export function usePluginsStats(): DashboardPluginsStats | null {
  * (image / video / other) + an `fs.stat` walk of `<uploadsDir>/plugins/`
  * + a dialect-aware database size query.
  */
-export function useStorageStats(): DashboardStorageStats | null {
-  return useDashboardEndpoint('storage', DashboardStorageStatsSchema)
+export function useStorageStats() {
+  return useAsyncResource<DashboardStorageStats>(async (signal) => {
+    try {
+      return await fetchDashboardEndpoint('storage', DashboardStorageStatsSchema, signal)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        throw new Error('You don’t have permission to view storage usage.', { cause: err })
+      }
+      throw err
+    }
+  }, [], { fallbackError: 'Couldn’t load storage usage.' })
 }
 
 /** Publish Lineup widget. Three small queries against `data_rows`. */
-export function usePublishLineupStats(): DashboardPublishLineupStats | null {
-  return useDashboardEndpoint('publish-lineup', DashboardPublishLineupStatsSchema)
+export function usePublishLineupStats() {
+  return useDashboardEndpoint('publish-lineup', PublishLineupStatsSchema, 'the publish lineup')
 }
 
 /** Activity widget. The heaviest endpoint — a 50-row `audit_events` scan. */
-export function useRecentActivityStats(): DashboardActivityStats | null {
-  return useDashboardEndpoint('activity', DashboardActivityStatsSchema)
+export function useRecentActivityStats() {
+  return useDashboardEndpoint('activity', DashboardActivityStatsSchema, 'recent activity')
+}
+
+export function useDomainStats() {
+  return useDashboardEndpoint('domain', DashboardDomainStatsSchema, 'the public URL')
 }

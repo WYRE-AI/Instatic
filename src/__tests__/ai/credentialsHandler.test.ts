@@ -24,7 +24,7 @@ describe('AI credential handler', () => {
           ? input.toString()
           : input.url
 
-      if (url === 'https://api.openai.com/v1/models') {
+      if (url === 'https://api.openai.com/v1/models' || url === 'https://93.184.216.34/v1/models') {
         return new Response(JSON.stringify({
           object: 'list',
           data: [{ id: 'gpt-4.1' }],
@@ -255,5 +255,55 @@ describe('AI credential handler', () => {
     expect(body.ok).toBe(false)
     expect(body.modelCount).toBeUndefined()
     expect(body.error).toContain('No live models were returned')
+  })
+
+  it('lets only the owner point a provider at an internal address (GHSA-886f)', async () => {
+    await harness.setupOwner() // seeds the install and enables role creation
+    const { cookie } = await harness.createRoleUser({
+      name: 'AI Manager',
+      slug: 'ai-manager',
+      capabilities: ['ai.providers.manage'],
+    })
+
+    // Non-owner + a base URL that resolves to an internal address → refused.
+    // (An owner setting the same is allowed — covered by the tests above, which
+    // create owner credentials against 127.0.0.1.)
+    const internal = await harness.ai('/admin/api/ai/credentials', {
+      method: 'POST',
+      cookie,
+      json: {
+        providerId: 'ollama',
+        authMode: 'baseUrl',
+        displayLabel: 'Internal probe',
+        baseUrl: 'http://127.0.0.1:11434',
+      },
+    })
+    expect(internal.status).toBe(403)
+
+    // Cloud-metadata address too.
+    const metadata = await harness.ai('/admin/api/ai/credentials', {
+      method: 'POST',
+      cookie,
+      json: {
+        providerId: 'openai-compatible',
+        authMode: 'baseUrl',
+        displayLabel: 'Metadata probe',
+        baseUrl: 'http://169.254.169.254/v1',
+      },
+    })
+    expect(metadata.status).toBe(403)
+
+    // Non-owner + a public host is fine (the mock serves its /v1/models).
+    const publicRes = await harness.ai('/admin/api/ai/credentials', {
+      method: 'POST',
+      cookie,
+      json: {
+        providerId: 'openai-compatible',
+        authMode: 'baseUrl',
+        displayLabel: 'Public host',
+        baseUrl: 'https://93.184.216.34',
+      },
+    })
+    expect(publicRes.status).toBe(201)
   })
 })

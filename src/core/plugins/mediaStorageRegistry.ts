@@ -15,9 +15,11 @@
  * Two-phase upload contract:
  *
  *   1. `adapter.beginWrite(input)` — adapter issues a signed `MediaStorageUploadPlan`.
- *   2. Host streams bytes directly to the URLs in the plan via Bun's
- *      native `fetch` (gated by the same `networkAllowedHosts` allowlist
- *      the sandbox already enforces).
+ *   2. Host streams bytes directly to the URLs in the plan via `guardedFetch`
+ *      — the plan URL is plugin-controlled, so it gets the same SSRF gate the
+ *      read path uses: internal addresses refused, connection pinned to the
+ *      checked IP, every redirect hop re-validated. There is deliberately no
+ *      host allowlist (an object-store endpoint is an arbitrary public host).
  *   3. `adapter.finalizeWrite({ storagePath, uploadReceipts })` — adapter
  *      confirms the upload landed and returns the final shape persisted
  *      on the DB row.
@@ -30,6 +32,7 @@
  * heap ceiling on its first 50 MB video upload.
  */
 
+import { isInPluginNamespace, mayReplaceRegistration } from './namespaceOwnership'
 import type {
   MediaAssetRole,
   MediaStorageAdapter,
@@ -122,6 +125,12 @@ function buildLocalDiskAdapter(options: LocalDiskAdapterOptions): MediaStorageAd
       const { join } = await import('node:path')
       await rm(join(options.uploadsDir, storagePath), { force: true })
     },
+    move: async ({ from, to }) => {
+      const { rename } = await import('node:fs/promises')
+      const { join } = await import('node:path')
+      // Both paths live under uploadsDir, so rename replaces the target atomically.
+      await rename(join(options.uploadsDir, from), join(options.uploadsDir, to))
+    },
     verify: async (): Promise<MediaStorageVerifyResult> => {
       const { stat } = await import('node:fs/promises')
       try {
@@ -144,6 +153,8 @@ function buildLocalDiskAdapter(options: LocalDiskAdapterOptions): MediaStorageAd
 
 class MediaStorageRegistry {
   private adapters = new Map<string, MediaStorageAdapter>()
+  /** Which plugin registered each plugin adapter (the local-disk adapter has no owner). */
+  private owners = new Map<string, string>()
   private localDiskReady = false
 
   /**
@@ -157,11 +168,12 @@ class MediaStorageRegistry {
   }
 
   /**
-   * Register a plugin adapter. Called by the QuickJS host bridge when a
-   * plugin invokes `api.cms.media.registerStorageAdapter(...)`. Phase B
-   * wires this side.
+   * Register a plugin adapter for `ownerPluginId`. Called by the QuickJS host
+   * bridge when a plugin invokes `api.cms.media.registerStorageAdapter(...)`.
+   * A plugin replaces its own adapter; it cannot replace another plugin's
+   * (see `namespaceOwnership.ts` for the one exception, nested plugin ids).
    */
-  register(adapter: MediaStorageAdapter): void {
+  register(adapter: MediaStorageAdapter, ownerPluginId: string): void {
     if (!adapter.id) {
       throw new Error('[mediaStorageRegistry] Adapter id is required')
     }
@@ -170,20 +182,31 @@ class MediaStorageRegistry {
         `[mediaStorageRegistry] Adapter id "" is reserved for the built-in local-disk adapter`,
       )
     }
+    if (!isInPluginNamespace(adapter.id, ownerPluginId)) {
+      throw new Error(
+        `[mediaStorageRegistry] Adapter id "${adapter.id}" must start with the plugin id "${ownerPluginId}."`,
+      )
+    }
+    const currentOwner = this.owners.get(adapter.id)
+    if (currentOwner !== undefined && !mayReplaceRegistration(adapter.id, ownerPluginId, currentOwner)) {
+      throw new Error(
+        `[mediaStorageRegistry] Adapter id "${adapter.id}" is registered by plugin "${currentOwner}"`,
+      )
+    }
     this.adapters.set(adapter.id, adapter)
+    this.owners.set(adapter.id, ownerPluginId)
   }
 
   /**
-   * Tear down every adapter registered under a given plugin id. Called on
-   * plugin disable / uninstall. The local-disk adapter is never affected.
+   * Tear down every adapter the given plugin registered. Called on plugin
+   * disable / uninstall. The local-disk adapter is never affected, and
+   * neither is another plugin's adapter whose id merely shares the prefix.
    */
   unregisterPlugin(pluginId: string): void {
-    const prefix = `${pluginId}.`
-    for (const id of this.adapters.keys()) {
-      if (id === LOCAL_DISK_ADAPTER_ID) continue
-      if (id === pluginId || id.startsWith(prefix)) {
-        this.adapters.delete(id)
-      }
+    for (const [id, owner] of this.owners) {
+      if (owner !== pluginId) continue
+      this.adapters.delete(id)
+      this.owners.delete(id)
     }
   }
 
@@ -230,6 +253,7 @@ class MediaStorageRegistry {
   /** Test-only reset. */
   __reset(): void {
     this.adapters.clear()
+    this.owners.clear()
     this.localDiskReady = false
   }
 }

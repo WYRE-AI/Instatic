@@ -1,3 +1,5 @@
+import { cn } from '@ui/cn'
+import { RowAttachments } from './RowAttachments'
 import { useEffect, useEffectEvent, useState, type ReactElement, type ReactNode } from 'react'
 import { Button } from '@ui/components/Button'
 import { ExternalLinkSolidIcon } from 'pixel-art-icons/icons/external-link-solid'
@@ -7,6 +9,7 @@ import { RelationPickerDialog } from '@admin/pages/data/components/RelationPicke
 import { useDataRowDraft } from '@admin/pages/data/hooks/useDataRowDraft'
 import { emptyCellValue } from '@admin/pages/data/utils/fieldDefaults'
 import type { DataTable, DataRow, DataRowCells } from '@core/data/schemas'
+import { readDisplayTitle } from '@core/data/cells'
 import type { DataField } from '@core/data/schemas'
 import styles from './DataInspector.module.css'
 
@@ -15,6 +18,7 @@ import styles from './DataInspector.module.css'
 // ---------------------------------------------------------------------------
 
 interface RowDetailProps {
+  mobile: boolean
   row: DataRow
   table: DataTable
   tables: DataTable[]
@@ -28,10 +32,12 @@ interface RowDetailProps {
   /** Resolve a row id to a row object for display in relation cells. */
   resolveRow: (rowId: string) => DataRow | null
   canEdit: boolean
+  canRestructure: boolean
   onDraftStateChange?: (state: DataRowDraftState | null) => void
 }
 
 export interface DataRowDraftState {
+  hasSavedChanges: boolean
   isDirty: boolean
   isSaving: boolean
   saveError: string | null
@@ -82,12 +88,6 @@ function authorDisplayName(row: DataRow): string {
   if (user?.displayName) return user.displayName
   if (user?.email) return user.email
   return '—'
-}
-
-function primaryDisplayValue(row: DataRow, table: DataTable): string {
-  const v = row.cells[table.primaryFieldId]
-  if (typeof v === 'string' && v.length > 0) return v
-  return row.id
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,7 @@ function DataRowForm({
   onSaveRow,
   resolveRow,
   canEdit,
+  canRestructure,
   onOpenEditor,
   onDraftStateChange,
 }: {
@@ -184,6 +185,7 @@ function DataRowForm({
   onSaveRow: (rowId: string, cells: DataRowCells) => Promise<DataRow>
   resolveRow: (rowId: string) => DataRow | null
   canEdit: boolean
+  canRestructure: boolean
   /** Forwarded to PageTreeCell — opens the visual editor for this row. */
   onOpenEditor?: () => void
   onDraftStateChange?: (state: DataRowDraftState | null) => void
@@ -208,22 +210,39 @@ function DataRowForm({
     ? (pickerField.allowMultiple ?? false)
     : false
 
+  // The parent's callback is read through Effect Events, so a new callback
+  // identity never re-runs these effects. The parent stores each report in
+  // state; reporting again on its re-render would loop for as long as a row
+  // is open.
   const reportDraftState = useEffectEvent(() => {
     onDraftStateChange?.({
+      hasSavedChanges: draft.hasSavedChanges,
       isDirty: draft.isDirty,
       isSaving: draft.isSaving,
       saveError: draft.saveError,
       flush: draft.flush,
     })
   })
+  const clearDraftState = useEffectEvent(() => onDraftStateChange?.(null))
   useEffect(() => {
     reportDraftState()
-    return () => onDraftStateChange?.(null)
-  }, [draft.isDirty, draft.isSaving, draft.saveError, onDraftStateChange])
+  }, [draft.hasSavedChanges, draft.isDirty, draft.isSaving, draft.saveError])
+  // The form is keyed by row id: unmounting means the row was closed or swapped.
+  useEffect(() => () => clearDraftState(), [])
 
   return (
     <>
-      <div className={styles.section}>
+      <div className={cn(styles.section, !canEdit && styles.readOnlyForm)}>
+        {!canEdit && (
+          <p className={styles.readOnlyNote} role="note">
+            View only. Editing entries here is not part of your role.
+          </p>
+        )}
+        {canEdit && !canRestructure && (
+          <p className={styles.readOnlyNote} role="note">
+            You can edit the custom fields. The built-in ones need permission to edit the site's structure.
+          </p>
+        )}
         {table.fields.map((field) => (
           <div key={field.id} className={styles.formGroup}>
             {field.type !== 'repeater' && (
@@ -240,7 +259,7 @@ function DataRowForm({
               onChange={(next) => draft.setCell(field.id, next)}
               onCommit={() => void draft.flush()}
               context="detail"
-              readOnly={!canEdit}
+              readOnly={!canEdit || (!canRestructure && field.builtIn === true)}
               rowId={row.id}
               tables={tables}
               resolveRelationTarget={resolveRow}
@@ -300,6 +319,7 @@ function DataRowForm({
 // ---------------------------------------------------------------------------
 
 export function RowDetail({
+  mobile,
   row,
   table,
   tables,
@@ -310,13 +330,14 @@ export function RowDetail({
   onSetRowStatus: _onSetRowStatus,
   resolveRow,
   canEdit,
+  canRestructure,
   onDraftStateChange,
 }: RowDetailProps): ReactElement {
   const showHeader = table.kind === 'postType' || table.kind === 'page' || table.kind === 'component'
 
   // Pick the right action for the header card based on kind. The handlers
   // are wired at the DataPage level; here we just dispatch on `kind`.
-  const primaryValue = primaryDisplayValue(row, table)
+  const primaryValue = readDisplayTitle(row.cells, table)
   let headerCard: ReactElement | null = null
 
   if (table.kind === 'postType') {
@@ -350,12 +371,14 @@ export function RowDetail({
 
   return (
     <>
+      {mobile && !showHeader && <h2 className={styles.rowTitle}>{primaryValue}</h2>}
       {showHeader && (
         <div className={styles.section}>
           {headerCard}
-          <RowMetaBlock row={row} />
+          {!mobile && <RowMetaBlock row={row} />}
         </div>
       )}
+      <RowAttachments key={row.id} rowId={row.id} />
       <DataRowForm
         row={row}
         table={table}
@@ -363,9 +386,11 @@ export function RowDetail({
         onSaveRow={onSaveRow}
         resolveRow={resolveRow}
         canEdit={canEdit}
+        canRestructure={canRestructure}
         onOpenEditor={formOpenEditor}
         onDraftStateChange={onDraftStateChange}
       />
+      {mobile && showHeader && <div className={styles.section}><RowMetaBlock row={row} /></div>}
     </>
   )
 }

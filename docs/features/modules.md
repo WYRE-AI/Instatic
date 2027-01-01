@@ -46,15 +46,15 @@ src/modules/base/
 ├── video/               — base.video (youtube.ts — ID parse + embed URL leaf)
 ├── list/                — base.list (items.ts — textarea item-splitting leaf)
 ├── loop/                — base.loop
-├── forms/               — base.form and form-control primitives
+├── forms/               — base.form and form-control primitives (content.ts: submit children/label rule)
 ├── visualComponentRef/  — base.visual-component-ref
 ├── slotOutlet/          — base.slot-outlet (VC author side)
 ├── slotInstance/        — base.slot-instance (VC consumer side)
 ├── shared/
-│   └── anchorTarget.ts  — AnchorTargetSchema, ANCHOR_TARGET_OPTIONS, anchorRel() (button + link)
+│   └── anchorTarget.ts  — ANCHOR_TARGET_OPTIONS, anchorRel(), mergeAnchorRel(), anchorHtmlAttributes(), anchorTargetAttr() (button + link; the default `''` emits no target, an explicit `_self` is kept; schema in @core/htmlAttributes)
 ├── utils/
 │   ├── escape.ts        — escapeHtml, safeUrl, sanitiseCssValue, buildStyle (re-exports publisher utils)
-│   ├── htmlTag.ts       — resolveHtmlTag, htmlTagControl, customHtmlTagControl, VOID_HTML_ELEMENTS
+│   ├── htmlTag.ts       — htmlTagControl, customHtmlTagControl (resolution lives in @core/htmlAttributes)
 │   └── mediaAttrs.ts    — buildMediaSrcset, pickMediaVariantUrl
 └── index.ts             — side-effect imports; each module self-registers on load
 ```
@@ -133,6 +133,14 @@ interface ModuleDefinition<TProps extends Record<string, unknown>> {
   /** Optional: external npm dependencies this module needs at runtime. */
   dependencies?: ModuleDependencies
 
+  /**
+   * Classes render() writes into its own HTML (or a frontend script toggles)
+   * that no node's classIds names: exact names or a `prefix*`. The class
+   * tree-shaker (`collectUsedStyleRuleIds`) keeps matching site class rules
+   * whenever the module is placed on the site; without it they are pruned.
+   */
+  emittedClassNames?: readonly string[]
+
   /** React component for the editor canvas live preview. */
   component: React.ComponentType<ModuleComponentProps<TProps>>
 
@@ -157,7 +165,7 @@ interface ModuleDefinition<TProps extends Record<string, unknown>> {
 
 Constraint #179: **`render()` is pure** — no DOM, no React, no side effects. Inputs in, strings out.
 
-`render()` may also return `js` next to `html`/`css` — an optional vanilla-JS runtime for the module TYPE, deduplicated per moduleId (like CSS) and served as an external file at `/_instatic/module-js/<moduleId>.js` on published pages. Authoring contract: a self-contained IIFE; bind via document-level event delegation (hole fragments insert into the DOM after load); idempotent; no load-order assumptions; no framework runtimes. Size discipline in the spirit of the ~1 KB hole runtime — the ~8 KB form runtime is the ceiling, not the norm. Module JS never executes in the admin canvas: the canvas renders React editor components, never published render() output.
+`render()` may also return `js` next to `html`/`css` — an optional vanilla-JS runtime for the module TYPE, deduplicated per moduleId (like CSS) and served as an external file at `/_instatic/module-js/<moduleId>.js?v=<contentHash>` on published pages (`?v=` is a hash of the JS body, so changing the runtime changes the URL browsers cache). Authoring contract: a self-contained IIFE; bind via document-level event delegation (hole fragments insert into the DOM after load); idempotent; no load-order assumptions; no framework runtimes. Size discipline in the spirit of the ~1 KB hole runtime — the ~16 KB form runtime (CMS and member forms in one script) is the ceiling, not the norm. Module JS never executes in the admin canvas: the canvas renders React editor components, never published render() output.
 
 ---
 
@@ -266,7 +274,7 @@ import './text'        // TextModule self-registers on load
 
 ### Plugin module registration
 
-Plugin modules are authored with `defineModule(...)` and bundled into `modules/index.js`. The browser editor loads that bundle as ESM through the plugin host bridge. The server publisher loads the same bundle through `server/plugins/modulePackVm.ts`, which rewrites the ESM default export into a QuickJS global before evaluating it in a separate VM.
+Plugin modules are authored with `defineModule(...)` and bundled into `modules/index.js`. The browser editor and the server publisher both load it through `src/core/plugins/quickjs/modulePackVm.ts`, which rewrites the ESM default export into a QuickJS global and evaluates it in a separate VM. The editor sanitizes the HTML a module returns before showing it on the canvas. See [plugin-system.md](plugin-system.md) → "Module packs in the editor".
 
 A plugin canvas module is rendered inside the editor's sandboxed iframe just like a first-party module.
 
@@ -307,6 +315,10 @@ The canvas renders modules inside per-breakpoint iframes. Two render paths:
 |----------------------------------------------------------------------------|------------------------------------------------------------|
 | The module's `render()` HTML inserted into the iframe (default)            | All modules with no `component`                            |
 | The module's React `component` rendered in a host-managed iframe           | When the module needs DOM access or interactive runtime    |
+
+`base.text` renders its stored text verbatim apart from escaping and hard breaks. An empty styled span stays empty in both the canvas and published HTML, so CSS and scripts can use it as a decoration.
+
+For authored HTML attributes, canvas modules use `useCanvasHtmlAttributes` in `src/modules/base/shared/useCanvasHtmlAttributes.ts`. A bare `hidden` hides the element and keeps its subtree available to scripts. The canvas also preserves explicit values such as `hidden="until-found"` for native browser reveal.
 
 The React component receives `ModuleComponentProps<TProps>`:
 
@@ -428,6 +440,8 @@ registry.registerOrReplace(HeadingModule)
 
 That's it. The module shows up in the picker, in the Properties panel, in the publisher, in the canvas.
 
+The Properties panel offers an Attributes view on every node, so a module that renders its own element also takes the authored attribute bag: an `htmlAttributes` prop (`Type.Record(Type.String(), Type.String(), HtmlAttributesPropSchemaOptions)`), `htmlAttributes: htmlAttributesControl()` in `schema`, `htmlAttributesAttr(props.htmlAttributes)` on the root element in `render()`, and `useCanvasHtmlAttributes(props.htmlAttributes)` spread on the root in the editor component. Write the module's own attributes first and the bag after, so a duplicate name keeps the module's value. `src/__tests__/htmlAttributesCoverage.test.ts` fails for a base module that leaves the bag out; the few modules that emit no element of their own are listed there with the reason. `base.outlet` takes the bag; on a page route its attributes go on the element the outlet is published as once it is styled (see [templates.md](templates.md#baseoutlet)).
+
 ### Override per-breakpoint props
 
 Nodes carry `breakpointOverrides: Record<breakpointId, Partial<TProps>>`. The publisher merges them on top of `props` for the active breakpoint:
@@ -495,7 +509,8 @@ At render time, `resolveDynamicProps(...)` substitutes the bound value. Used ins
   - `src/core/module-engine/dependencies.ts` — `ModuleDependencies`, `getMissingModuleDependencies`
   - `src/modules/base/index.ts` — boot-time first-party registration
   - `src/modules/base/utils/escape.ts` — `escapeHtml`, `safeUrl`, `buildStyle`
-  - `src/modules/base/utils/htmlTag.ts` — `resolveHtmlTag`, `htmlTagControl`, `VOID_HTML_ELEMENTS`
+  - `src/core/htmlAttributes/tags.ts` — `resolveHtmlTag`, `BUILTIN_HTML_TAGS`, `VOID_HTML_ELEMENTS`
+  - `src/modules/base/utils/htmlTag.ts` — `htmlTagControl`, `customHtmlTagControl`
   - `src/modules/base/utils/mediaAttrs.ts` — `buildMediaSrcset`, `pickMediaVariantUrl`
 - Gate tests:
   - `src/__tests__/architecture/component-system-placement.test.ts`

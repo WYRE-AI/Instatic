@@ -9,21 +9,28 @@ permissions:
   contents: write
   packages: write
 
+# A tag of someone else's action can be moved to other code at any time. The
+# jobs that build, smoke test and sign the server downloads therefore pin every
+# action to a commit, and every job here pins setup-bun. Bun itself comes from
+# `packageManager` in package.json. Gated by serverArtifactTargets.test.ts.
 jobs:
   verify:
     name: Verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.3.11
+          bun-version-file: package.json
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Check tagged changelog section
+        run: bun scripts/release-notes.ts "$GITHUB_REF_NAME" > /dev/null
 
       - name: Build
         run: bun run build
@@ -31,19 +38,33 @@ jobs:
       - name: Test
         run: bun test
 
+      - name: Test Server CLI with native Bun APIs
+        working-directory: tools/server-cli
+        run: bun test
+
       - name: Lint
         run: bun run lint
 
-  image:
-    name: Publish GHCR Image
-    runs-on: ubuntu-latest
+  image-build:
+    name: Build GHCR Image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    needs: verify
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    needs: sign-server-artifacts
+    strategy:
+      # Let the other architecture finish so its log is available, but the
+      # `image` job below only tags a release when both digests exist.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            artifact: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            artifact: arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release version
         id: version
@@ -54,21 +75,18 @@ jobs:
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
       # `github.repository` is not guaranteed lowercase (this fork lives under
-      # WYRE-AI), and GHCR image refs must be — same fix already applied in
-      # WYRE-AI/conduit's deploy.yml after that repo's own org move produced
-      # an invalid `ghcr.io/WYRE-AI/conduit` ref. Computed once here so the
-      # image tag can't silently point at upstream's own corebunch/instatic
-      # package again.
+      # WYRE-AI), and GHCR image refs must be. Computed once here so the image
+      # tag can't silently point at upstream's own corebunch/instatic package.
       - name: Resolve GHCR image repo
         id: repo
         env:
@@ -76,61 +94,296 @@ jobs:
         run: |
           echo "image=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
+      # Labels only: the tags are applied once, to the merged manifest, by the
+      # `image` job. The version pattern keeps the version label semver-shaped.
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ steps.repo.outputs.image }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             INSTATIC_VERSION=${{ steps.version.outputs.version }}
             INSTATIC_REVISION=${{ github.sha }}
             INSTATIC_CREATED=${{ steps.version.outputs.created }}
 
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    name: Publish GHCR Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: image-build
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download image digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # `github.repository` is not guaranteed lowercase (this fork lives under
+      # WYRE-AI), and GHCR image refs must be. Computed once here so the image
+      # tag can't silently point at upstream's own corebunch/instatic package.
+      - name: Resolve GHCR image repo
+        id: repo
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          echo "image=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      # The moving major tag (`:1`) starts with 1.0.0: a `:0` tag would promise
+      # compatibility across pre-1.0 releases that never had it.
+      # A prerelease tag (v1.0.0-rc.1) publishes its own version tag only:
+      # the action leaves out the minor and major tags, and `latest` is off.
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ steps.repo.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Create multi-architecture manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+        shell: bash
+        run: |
+          mapfile -t TAGS < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          DIGESTS=(*)
+          if [ "${#DIGESTS[@]}" -ne 2 ]; then
+            echo "Expected 2 platform digests, found ${#DIGESTS[@]}" >&2
+            exit 1
+          fi
+          ARGS=()
+          for TAG in "${TAGS[@]}"; do
+            ARGS+=(--tag "$TAG")
+          done
+          for DIGEST in "${DIGESTS[@]}"; do
+            ARGS+=("ghcr.io/${{ steps.repo.outputs.image }}@sha256:$DIGEST")
+          done
+          docker buildx imagetools create "${ARGS[@]}"
+
+      - name: Inspect published image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: docker buildx imagetools inspect "ghcr.io/${{ steps.repo.outputs.image }}:${VERSION}"
+
+  release:
+    name: Create GitHub Release
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-server-downloads
+          path: .tmp/server-artifacts/
+      - name: Create release from tagged changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # A retry must never replace downloads or accept a partial release.
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > "$RUNNER_TEMP/existing.json"
+            for file in .tmp/server-artifacts/*; do
+              digest=$(sha256sum "$file" | cut -d' ' -f1)
+              jq -e --arg name "${file##*/}" --arg digest "sha256:$digest" \
+                '.draft == false and any(.assets[]; .name == $name and .digest == $digest)' \
+                "$RUNNER_TEMP/existing.json" >/dev/null || {
+                  echo "::error::Existing release is incomplete or differs at ${file##*/}"
+                  exit 1
+                }
+            done
+            exit 0
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq .body > "$RUNNER_TEMP/generated-notes.md"
+          bun scripts/release-notes.ts "$GITHUB_REF_NAME" "$RUNNER_TEMP/generated-notes.md" > "$RUNNER_TEMP/release-notes.md"
+          # A prerelease (v1.0.0-rc.1) is marked as one, so it is never the
+          # repository's latest release.
+          PRERELEASE=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then PRERELEASE=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${PRERELEASE[@]}" \
+            --title "Instatic ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            .tmp/server-artifacts/instatic-server-*.tar.gz \
+            .tmp/server-artifacts/instatic-server-*-checksums.txt \
+            .tmp/server-artifacts/instatic-server-*-checksums.txt.sig \
+            .tmp/server-artifacts/instatic-cli-*
+
+  build-server-artifacts:
+    name: Build Server Artifacts
+    permissions:
+      contents: read
+    # macOS arm64 runner cross-compiles every supported target from one machine.
+    # Pinned to a release GitHub still hosts: `macos-14` was retired, and a
+    # retired label blocks publication.
+    runs-on: macos-15
+    timeout-minutes: 30
+    needs: verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
+      - name: Install dependencies (all platforms' native packages)
+        run: bun install --frozen-lockfile --os='*' --cpu='*'
+
+      - name: Build admin app
+        run: bun run build
+
+      - name: Build server artifacts
+        run: bun run release:server-artifacts -- --all --version "${GITHUB_REF_NAME#v}"
+
+      - name: Build Linux CLI and stage installer
+        run: bun scripts/build-cli-artifacts.ts "${GITHUB_REF_NAME#v}"
+
+      - name: Stage server downloads for native verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-downloads
+          path: .tmp/server-artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-server-artifacts:
+    name: Verify Server Artifact (${{ matrix.runner }})
+    needs: build-server-artifacts
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-downloads
+          path: .tmp/server-artifacts/
+      - name: Smoke test native server
+        run: bun scripts/smoke-server-artifact.ts "${GITHUB_REF_NAME#v}"
+
+      - name: Smoke test native CLI and check installer syntax
+        run: bun scripts/smoke-cli-artifact.ts "${GITHUB_REF_NAME#v}"
+
+  sign-server-artifacts:
+    name: Verify and sign complete native release
+    environment: native-release
+    needs: smoke-server-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-downloads
+          path: .tmp/server-artifacts/
+      - name: Sign verified checksums
+        env:
+          SERVER_RELEASE_ED25519_PEM: ${{ secrets.SERVER_RELEASE_ED25519_PEM }}
+        run: bun scripts/sign-server-artifacts.ts "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-server-downloads
+          path: .tmp/server-artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   bundle:
     name: Publish Release Bundle
     runs-on: ubuntu-latest
     needs:
-      - verify
       - image
+      - release
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.3.11
+          bun-version-file: package.json
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - name: Build release bundle
         run: bun run release:bundle -- "${{ needs.image.outputs.version }}"
-
-      - name: Create release if missing
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            exit 0
-          fi
-          gh release create "$GITHUB_REF_NAME" \
-            --title "Instatic ${{ needs.image.outputs.version }}" \
-            --generate-notes
 
       - name: Upload release bundle
         env:
@@ -139,3 +392,117 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" \
             ".tmp/release/instatic-${{ needs.image.outputs.version }}-release-bundle.tar.gz" \
             --clobber
+
+  plugin-sdk:
+    name: Publish Plugin SDK
+    runs-on: ubuntu-latest
+    # After `bundle`, which creates the GitHub Release: this job only uploads.
+    needs:
+      - image
+      - bundle
+    env:
+      SDK_VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build plugin SDK package
+        run: bun run sdk:pack -- "$SDK_VERSION"
+
+      # Plugin projects lock this URL with an integrity hash, so an asset that
+      # is already there is never replaced, even by a re-run of this job.
+      - name: Upload plugin SDK package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="instatic-cms-plugin-sdk-${SDK_VERSION}.tgz"
+          EXISTING="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          if grep -Fxq "$ASSET" <<<"$EXISTING"; then
+            echo "::notice::${ASSET} is already attached to ${GITHUB_REF_NAME}. Leaving it as it is."
+            exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" ".tmp/plugin-sdk/${ASSET}"
+
+  plugin-sdk-npm:
+    name: Stage Plugin SDK on npm
+    # Off until the repository variable PUBLISH_PLUGIN_SDK_TO_NPM is "true".
+    # Set it once @instatic-cms/plugin-sdk exists on npm with this workflow as its
+    # trusted publisher: npm then accepts this job's OIDC token, so the
+    # repository holds no npm token. See docs/deployment/release-workflow.md.
+    if: ${{ vars.PUBLISH_PLUGIN_SDK_TO_NPM == 'true' }}
+    runs-on: ubuntu-latest
+    needs:
+      - image
+      - plugin-sdk
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SDK_VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      # Staged publishing (`npm stage`) needs npm 12, which needs Node 24.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Update npm
+        run: npm install --global npm@^12
+
+      - name: Check whether this version is already on npm
+        id: npm
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Only stdout decides "published": a warning on stderr must not.
+          # A version on stdout: already there. An E404: not there, publish.
+          # Anything else is a registry or network error and fails the job.
+          if published="$(npm view "@instatic-cms/plugin-sdk@${SDK_VERSION}" version 2>npm-view.err)"; then
+            if [ "$published" = "$SDK_VERSION" ]; then
+              echo "::notice::@instatic-cms/plugin-sdk ${SDK_VERSION} is already on npm."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+            elif [ -z "$published" ]; then
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Unexpected answer from npm view: $published"
+              cat npm-view.err
+              exit 1
+            fi
+          elif grep -q 'E404' npm-view.err; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            cat npm-view.err
+            exit 1
+          fi
+
+      - name: Download the released package
+        if: steps.npm.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "instatic-cms-plugin-sdk-${SDK_VERSION}.tgz"
+
+      # The trusted publisher may only stage: the version reaches the registry
+      # once a maintainer approves it on npmjs.com (or `npm stage approve`).
+      # A prerelease must not become what `bun add @instatic-cms/plugin-sdk` installs.
+      - name: Stage on npm
+        if: steps.npm.outputs.publish == 'true'
+        shell: bash
+        run: |
+          case "$SDK_VERSION" in
+            *-*) DIST_TAG=next ;;
+            *) DIST_TAG=latest ;;
+          esac
+          npm stage publish "instatic-cms-plugin-sdk-${SDK_VERSION}.tgz" --access public --tag "$DIST_TAG"
+          echo "::notice::@instatic-cms/plugin-sdk ${SDK_VERSION} is staged. Approve it on npmjs.com to publish it."

@@ -1,6 +1,6 @@
 import { useSyncExternalStore, type CSSProperties } from 'react'
 import { useEditorStore } from '@site/store/store'
-import type { LeftSidebarPanelId } from '@site/store/slices/uiSlice'
+import type { LeftSidebarPanelId } from '@site/store/slices/leftDock'
 import type { IconComponent } from 'pixel-art-icons/types'
 import { AiSettingsSolidIcon } from 'pixel-art-icons/icons/ai-settings-solid'
 import { DatabaseSolidIcon } from 'pixel-art-icons/icons/database-solid'
@@ -8,6 +8,9 @@ import { BoxStackSolidIcon } from 'pixel-art-icons/icons/box-stack-solid'
 import { PaintBucketSolidIcon } from 'pixel-art-icons/icons/paint-bucket-solid'
 import { ColorsSwatchSolidIcon } from 'pixel-art-icons/icons/colors-swatch-solid'
 import { Button } from '@ui/components/Button'
+import { pushToast } from '@ui/components/Toast'
+import { getErrorMessage } from '@core/utils/errorMessage'
+import { cn } from '@ui/cn'
 import { assignRailAccents, railTintVar, type RailAccent } from '@ui/railAccent'
 import { pluginRuntime } from '@core/plugins/runtime'
 import { resolvePluginPanelIcon } from './pluginPanelIcons'
@@ -26,7 +29,8 @@ interface RailItem {
   icon: IconComponent
   iconName: string
   accent: RailAccent
-  open: boolean
+  open?: boolean
+  detached?: boolean
   disabled?: boolean
   onToggle: () => void
   disabledTitle?: string
@@ -61,6 +65,8 @@ const PRIMARY_RAIL_ITEMS: PrimaryRailItem[] = [
   },
 ]
 
+const EMAIL_RAIL_IDS = new Set<LeftSidebarPanelId>(['explorer', 'selectors'])
+
 const GLOBAL_RAIL_ITEMS: PrimaryRailItem[] = [
   {
     id: 'agent',
@@ -71,7 +77,7 @@ const GLOBAL_RAIL_ITEMS: PrimaryRailItem[] = [
 ]
 
 interface PanelRailProps {
-  workspace?: 'site' | 'content' | 'media'
+  workspace?: 'site' | 'content' | 'media' | 'email'
   editable?: boolean
   canUseAiChat?: boolean
   railOnly?: boolean
@@ -82,6 +88,9 @@ const getPluginPanelsSnapshot = () => pluginRuntime.getPanels()
 // Reuse the same empty array on the server so useSyncExternalStore doesn't
 // detect a snapshot mismatch.
 const SERVER_PLUGIN_PANELS_SNAPSHOT: ReturnType<typeof getPluginPanelsSnapshot> = []
+
+const getDockCommands = () => pluginRuntime.getSiteDockCommands()
+const NO_DOCK_COMMANDS: ReturnType<typeof getDockCommands> = []
 
 export function PanelRail({
   workspace = 'site',
@@ -94,7 +103,9 @@ export function PanelRail({
   const frameworkOpen = useEditorStore((s) => s.frameworkPanelOpen)
   const dependenciesOpen = useEditorStore((s) => s.dependenciesPanelOpen)
   const agentOpen = useEditorStore((s) => s.isAgentOpen)
+  const leftPanelModes = useEditorStore((s) => s.leftPanelModes)
   const activePluginPanelId = useEditorStore((s) => s.activePluginPanelId)
+  const pluginPanelMode = useEditorStore((s) => s.pluginPanelMode)
 
   const toggleLeftSidebarPanel = useEditorStore((s) => s.toggleLeftSidebarPanel)
   const setLeftSidebarPanel = useEditorStore((s) => s.setLeftSidebarPanel)
@@ -105,11 +116,15 @@ export function PanelRail({
   // Subscribe to the plugin runtime so newly-registered panels appear in the
   // rail without a manual refresh. The runtime emits on every register/reset
   // — same channel toolbar buttons and commands already use.
-  const pluginPanels = useSyncExternalStore(
+  const registeredPanels = useSyncExternalStore(
     subscribePluginRuntime,
     getPluginPanelsSnapshot,
     () => SERVER_PLUGIN_PANELS_SNAPSHOT,
   )
+
+  const pluginPanels = workspace === 'email' ? SERVER_PLUGIN_PANELS_SNAPSHOT : registeredPanels
+  const commands = useSyncExternalStore(subscribePluginRuntime, getDockCommands, () => NO_DOCK_COMMANDS)
+  const dockCommands = editable && workspace === 'site' ? commands : NO_DOCK_COMMANDS
 
   const panelOpenById = {
     explorer: explorerOpen,
@@ -124,7 +139,9 @@ export function PanelRail({
   // only appear when the user can edit structure. The AI assistant follows
   // `ai.chat`, independent of editability.
   const READ_ONLY_RAIL_IDS = new Set<LeftSidebarPanelId>(['explorer'])
-  const visiblePrimaryItems = editable
+  const visiblePrimaryItems = workspace === 'email'
+    ? PRIMARY_RAIL_ITEMS.filter((item) => EMAIL_RAIL_IDS.has(item.id))
+    : editable
     ? PRIMARY_RAIL_ITEMS
     : PRIMARY_RAIL_ITEMS.filter((item) => READ_ONLY_RAIL_IDS.has(item.id))
   const visibleGlobalItems = canUseAiChat ? GLOBAL_RAIL_ITEMS : []
@@ -147,6 +164,7 @@ export function PanelRail({
     return {
       ...item,
       open: panelOpenById[item.id] && !railOnly,
+      detached: panelOpenById[item.id] && leftPanelModes[item.id] === 'floating',
       onToggle: () => {
         if (railOnly) {
           revealBuiltInPanel(item.id)
@@ -182,9 +200,9 @@ export function PanelRail({
   // explicit accent keep it; the rest get deterministic identity colors with
   // repeat avoidance within the plugin rail group.
   const pluginAccents = assignRailAccents(
-    pluginPanels,
+    [...pluginPanels, ...dockCommands],
     (panel) => `plugin:${panel.id}:${panel.label}`,
-    (panel) => panel.accent,
+    (panel) => 'accent' in panel ? panel.accent : undefined,
   )
   const pluginItems: RailItem[] = editable
     ? pluginPanels.map((panel, index) => ({
@@ -194,6 +212,7 @@ export function PanelRail({
         iconName: panel.iconName,
         accent: pluginAccents[index] ?? 'mint',
         open: activePluginPanelId === panel.id && !railOnly,
+        detached: activePluginPanelId === panel.id && pluginPanelMode === 'floating',
         onToggle: () => {
           if (railOnly) {
             revealPluginPanel(panel.id)
@@ -204,6 +223,26 @@ export function PanelRail({
         shortcutLabel: panel.shortcutLabel,
       }))
     : []
+
+  for (const [index, command] of dockCommands.entries()) {
+    const iconName = command.iconName ?? 'box'
+    pluginItems.push({
+      id: `command:${command.id}`,
+      label: command.label,
+      icon: resolvePluginPanelIcon(iconName),
+      iconName,
+      accent: pluginAccents[pluginPanels.length + index] ?? 'mint',
+      onToggle: async () => {
+        try {
+          const result = await pluginRuntime.runCommand(command.id)
+          if (result?.message) pushToast({ kind: 'success', title: result.message })
+        } catch (err) {
+          console.error('[PanelRail] Plugin command failed:', err)
+          pushToast({ kind: 'error', title: command.label, body: getErrorMessage(err, 'Command failed') })
+        }
+      },
+    })
+  }
 
   return (
     <nav
@@ -238,31 +277,34 @@ export function PanelRail({
 
 function RailButton({ item }: { item: RailItem }) {
   const RailIcon = item.icon
-  const action = item.open ? 'Close' : 'Open'
+  const name = item.open === undefined ? item.label : `${item.label} panel`
+  const accessibleName = item.open === undefined ? name : `${item.open ? 'Close' : 'Open'} ${name}`
   const style = {
     '--rail-icon-tint': railTintVar(item.accent),
   } as CSSProperties
   const title = item.disabled
     ? item.disabledTitle
     : item.shortcutLabel
-      ? `${item.label} panel (${item.shortcutLabel})`
-      : `${item.label} panel`
+      ? `${name} (${item.shortcutLabel})`
+      : name
 
   return (
     <Button
       variant="ghost"
       size="md"
       iconOnly
-      pressed={item.open}
-      aria-label={`${action} ${item.label} panel`}
+      pressed={item.open && !item.detached}
+      aria-label={accessibleName}
       disabled={item.disabled}
       tooltip={title}
+      tooltipOpenOnFocus={!item.open}
       data-testid={`panel-rail-${item.id}`}
       data-icon={item.iconName}
       data-accent={item.accent}
+      data-detached={item.detached ? 'true' : undefined}
       style={style}
       onClick={item.onToggle}
-      className={styles.railButton}
+      className={cn(styles.railButton, item.detached && styles.railButtonDetached)}
     >
       <span className={styles.activeIndicator} aria-hidden="true" />
       <RailIcon size={16} className={styles.railIcon} />

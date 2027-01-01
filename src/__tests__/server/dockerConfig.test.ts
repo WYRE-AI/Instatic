@@ -22,13 +22,53 @@ describe('self-host docker config', () => {
   it('defines a production Docker image that builds assets before runtime startup', () => {
     const dockerfile = readFileSync('Dockerfile', 'utf8')
 
-    expect(dockerfile).toContain('FROM oven/bun:1.3.11 AS build')
+    expect(dockerfile).toContain('ARG BUN_VERSION=1.4.2')
+    expect(dockerfile).toContain('FROM oven/bun:${BUN_VERSION} AS build')
     expect(dockerfile).toContain('RUN bun run build')
-    expect(dockerfile).toContain('FROM oven/bun:1.3.11 AS runtime')
+    expect(dockerfile).toContain('FROM oven/bun:${BUN_VERSION} AS runtime')
     expect(dockerfile).toContain('ARG INSTATIC_VERSION=dev')
     expect(dockerfile).toContain('LABEL org.opencontainers.image.version="${INSTATIC_VERSION}"')
     expect(dockerfile).toContain('CMD ["bun", "run", "server/index.ts"]')
     expect(dockerfile).not.toContain('vite build && bun run server/index.ts')
+  })
+
+  it('publishes amd64 and arm64 images on native release runners', () => {
+    const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
+
+    expect(workflow).toContain('runner: ubuntu-latest')
+    expect(workflow).toContain('runner: ubuntu-24.04-arm')
+    expect(workflow).toContain('platform: linux/amd64')
+    expect(workflow).toContain('platform: linux/arm64')
+    expect(workflow).toContain('push-by-digest=true')
+    expect(workflow).toContain('docker buildx imagetools create')
+    expect(workflow).not.toContain('docker/setup-qemu-action')
+  })
+
+  it('tags the merged manifest once, after both architectures are built', () => {
+    const workflow = Bun.YAML.parse(readFileSync('.github/workflows/release.yml', 'utf8')) as {
+      jobs: Record<string, { needs?: string | string[]; steps: { id?: string; with?: { tags?: string } }[] }>
+    }
+    const metaTags = (job: string) =>
+      workflow.jobs[job].steps.find((step) => step.id === 'meta')?.with?.tags ?? ''
+
+    expect(workflow.jobs['build-server-artifacts'].needs).toBe('verify')
+    expect(workflow.jobs['smoke-server-artifacts'].needs).toBe('build-server-artifacts')
+    expect(workflow.jobs['sign-server-artifacts'].needs).toBe('smoke-server-artifacts')
+    expect(workflow.jobs['image-build'].needs).toBe('sign-server-artifacts')
+    expect(workflow.jobs.image.needs).toBe('image-build')
+    expect(workflow.jobs.release.needs).toBe('image')
+
+    const published = metaTags('image')
+    expect(published).toContain('type=semver,pattern={{version}}')
+    expect(published).toContain('type=semver,pattern={{major}}.{{minor}}')
+    expect(published).toContain("type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}")
+    // A prerelease tag must not move `latest`, nor become the latest GitHub release.
+    expect(published).toContain("type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}")
+    expect(readFileSync('.github/workflows/release.yml', 'utf8')).toContain('PRERELEASE=(--prerelease)')
+
+    // The per-architecture builds push by digest only; a tag there would point
+    // at a single-architecture image until the merge job overwrote it.
+    expect(metaTags('image-build')).not.toContain('latest')
   })
 
   it('keeps TypeScript path aliases available in the runtime image', () => {
@@ -63,6 +103,10 @@ describe('self-host docker config', () => {
     expect(compose).toContain('condition: service_healthy')
     expect(compose).toContain('postgres_data:')
     expect(compose).toContain('uploads:')
+    // Runtime npm packages live on a volume in both database modes, outside
+    // the publicly served uploads directory.
+    expect(compose).toContain('RUNTIME_CACHE_DIR: /app/data/runtime-cache')
+    expect(compose).toContain('- data:/app/data')
     expect(buildOverride).toContain('build:')
     expect(buildOverride).toContain('dockerfile: Dockerfile')
   })

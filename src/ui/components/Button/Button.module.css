@@ -6,6 +6,7 @@
 
 /* ── Base ─────────────────────────────────────────────────────────────────── */
 .btn {
+    height: var(--control-size);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -48,7 +49,6 @@
 
 /* ── Sizes ────────────────────────────────────────────────────────────────── */
 .size-micro {
-    height: 18px;
     padding: 0 var(--space-3xs);
     gap: var(--space-4xs);
     font-size: var(--text-2xs);
@@ -56,7 +56,6 @@
 }
 
 .size-xs {
-    height: 22px;
     padding: 0 var(--space-xs);
     border-radius: 8px;
     gap: var(--space-3xs);
@@ -64,21 +63,18 @@
 }
 
 .size-sm {
-    height: 26px;
     padding: 0 var(--space-s);
     gap: var(--space-3xs);
     font-size: var(--text-xs);
 }
 
 .size-md {
-    height: 32px;
     padding: var(--space-xs) var(--space-xl);
     gap: var(--space-2xs);
     font-size: var(--text-s);
 }
 
 .size-lg {
-    height: 44px;
     padding: 0 var(--space-2xl);
     gap: var(--space-xs);
     font-size: var(--text-m);
@@ -86,22 +82,8 @@
 
 /* ── Icon-only (square) ───────────────────────────────────────────────────── */
 .iconOnly {
+    width: var(--control-size);
     padding: 0;
-}
-.size-micro.iconOnly {
-    width: 18px;
-}
-.size-xs.iconOnly {
-    width: 26px;
-}
-.size-sm.iconOnly {
-    width: 28px;
-}
-.size-md.iconOnly {
-    width: 32px;
-}
-.size-lg.iconOnly {
-    width: 44px;
 }
 
 .fullWidth {
@@ -187,17 +169,20 @@
 }
 
 /* ── Variant: primary ─────────────────────────────────────────────────────── */
+/* The one visually loud button: a high-contrast inverse pill (white in the
+   dark theme, ink in the light theme) so the screen's key action reads
+   instantly. */
 .variant-primary {
-    background: var(--overlay-20);
-    color: var(--text);
+    background: var(--btn-primary-bg);
+    color: var(--btn-primary-fg);
 }
 
 .variant-primary:hover {
-    background: var(--overlay-30);
+    background: var(--btn-primary-bg-hover);
 }
 
 .variant-primary:active {
-    background: var(--overlay-20);
+    background: var(--btn-primary-bg-active);
 }
 
 /* ── Variant: secondary ───────────────────────────────────────────────────── */
@@ -271,4 +256,15 @@
     background: var(--overlay-5);
     border-left-color: var(--text);
     color: var(--text);
+}
+
+.busySpinner {
+    display: inline-flex;
+    animation: btnBusySpin 0.9s linear infinite;
+}
+
+@keyframes btnBusySpin {
+    to {
+        transform: rotate(360deg);
+    }
 }

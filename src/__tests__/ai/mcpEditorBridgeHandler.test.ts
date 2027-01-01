@@ -31,6 +31,25 @@ describe('MCP editor bridge handler', () => {
     expect(invalid.status).toBe(400)
   })
 
+  it('lets a waiting tab reclaim the workspace once the active stream closes', async () => {
+    const { cookie } = await harness.createRoleUser({
+      name: 'Site Reader', slug: 'mcp-site-standby', capabilities: ['site.read'],
+    })
+    const path = BASE + '?scope=site'
+    const first = await harness.ai(path, { cookie })
+    try {
+      expect(first.status).toBe(200)
+      const waiting = await harness.ai(path, { cookie })
+      expect(waiting.status).toBe(204)
+      expect(waiting.body).toBeNull()
+    } finally {
+      await first.body?.cancel()
+    }
+    const next = await harness.ai(path, { cookie })
+    expect(next.status).toBe(200)
+    await next.body?.cancel()
+  })
+
   it('gates each bridge scope by access to its matching workspace', async () => {
     const siteUser = await harness.createRoleUser({
       name: 'Site Reader',
@@ -58,7 +77,9 @@ describe('MCP editor bridge handler', () => {
       signal: siteCtrl.signal,
     })
     expect(siteAllowed.status).toBe(200)
-    expect(siteAllowed.headers.get('content-type')).toBe('application/x-ndjson')
+    expect(siteAllowed.headers.get('content-type')).toBe('text/event-stream')
+    expect(siteAllowed.headers.get('cache-control')).toBe('no-cache, no-transform')
+    expect(siteAllowed.headers.get('x-accel-buffering')).toBe('no')
     siteCtrl.abort()
 
     const contentCtrl = new AbortController()
@@ -67,7 +88,9 @@ describe('MCP editor bridge handler', () => {
       signal: contentCtrl.signal,
     })
     expect(contentAllowed.status).toBe(200)
-    expect(contentAllowed.headers.get('content-type')).toBe('application/x-ndjson')
+    expect(contentAllowed.headers.get('content-type')).toBe('text/event-stream')
+    expect(contentAllowed.headers.get('cache-control')).toBe('no-cache, no-transform')
+    expect(contentAllowed.headers.get('x-accel-buffering')).toBe('no')
     contentCtrl.abort()
   })
 })

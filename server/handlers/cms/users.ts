@@ -3,6 +3,7 @@
  *
  *   GET    /admin/api/cms/users      — list every user with their role
  *   POST   /admin/api/cms/users      — create a user (rejects role=owner)
+ *   POST   /admin/api/cms/users/invite — invite a user by email or link
  *   PATCH  /admin/api/cms/users/:id  — update fields, change password, change role
  *   DELETE /admin/api/cms/users/:id  — soft delete a user
  *
@@ -14,8 +15,16 @@
  * owns its own method-routing, body-parsing, and audit emission.
  */
 import type { DbClient } from '../../db/client'
+import { handleInviteUser } from './userInvitations'
+import { userInvitationAvailability } from '../../auth/userInvitations'
 import { hashPassword } from '../../auth/tokens'
-import { getSessionHash, requireCapability, requireStepUp } from '../../auth/authz'
+import {
+  capabilitiesUserCannotGrant,
+  getSessionHash,
+  requireCapability,
+  requireStepUp,
+  rejectsRoleAssignment,
+} from '../../auth/authz'
 import type { AuthUser } from '../../repositories/users'
 import { createAuditEvent } from '../../repositories/audit'
 import { revokeAllOtherSessions } from '../../repositories/sessions'
@@ -29,6 +38,7 @@ import {
 } from '../../repositories/users'
 import type { UserStatus } from '../../types'
 import { Type } from '@core/utils/typeboxHelpers'
+import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE } from '@core/utils/passwordPolicy'
 import { badRequest, jsonResponse, readValidatedBody } from '../../http'
 import {
   CMS_API_PREFIX,
@@ -38,7 +48,7 @@ import {
 } from './shared'
 import { runRouteTable, type Route, type RouteParams } from './routeTable'
 
-const UserCreateBodySchema = Type.Object({
+export const UserCreateBodySchema = Type.Object({
   email: Type.String(),
   displayName: Type.Optional(Type.String()),
   password: Type.String(),
@@ -46,7 +56,7 @@ const UserCreateBodySchema = Type.Object({
   status: Type.Optional(UserStatusSchema),
 })
 
-const UserPatchBodySchema = Type.Partial(Type.Object({
+export const UserPatchBodySchema = Type.Partial(Type.Object({
   email: Type.String(),
   displayName: Type.String(),
   password: Type.String(),
@@ -71,33 +81,31 @@ async function rejectsLastOwnerRemoval(
   return (removesOwnerRole || deactivatesOwner) && await countActiveOwners(db) <= 1
 }
 
-function rejectsOwnerRoleAssignment(roleId: string | undefined): Response | null {
-  return roleId === 'owner'
-    ? jsonResponse({ error: 'Owner role is setup-only' }, { status: 400 })
-    : null
-}
-
 const USER_NOT_FOUND_BODY = { error: 'User not found' }
 
 function userNotFound(): Response {
   return jsonResponse(USER_NOT_FOUND_BODY, { status: 404 })
 }
 
-const PASSWORD_MIN_LENGTH = 12
-
 function rejectsShortPassword(password: string | undefined): Response | null {
   if (password === undefined) return null
-  return password.length >= PASSWORD_MIN_LENGTH
+  return password.length >= MIN_PASSWORD_LENGTH
     ? null
-    : badRequest(`Password must be at least ${PASSWORD_MIN_LENGTH} characters`)
+    : badRequest(PASSWORD_TOO_SHORT_MESSAGE)
 }
 
 // ---------------------------------------------------------------------------
 // Per-route handlers
 // ---------------------------------------------------------------------------
 
-async function handleListUsers(_req: Request, db: DbClient): Promise<Response> {
-  return jsonResponse({ users: await listUsers(db) })
+async function handleListUsers(req: Request, db: DbClient): Promise<Response> {
+  const query = new URL(req.url).searchParams
+  const [directory, invitations] = await Promise.all([
+    listUsers(db, query.get('q') ?? '', Number(query.get('offset'))),
+    userInvitationAvailability(db, req),
+  ])
+  // The directory offers "Invite user" only in the ways that can work here.
+  return jsonResponse({ ...directory, invitations })
 }
 
 async function handleCreateUser(
@@ -111,16 +119,18 @@ async function handleCreateUser(
 
   const body = await readValidatedBody(req, UserCreateBodySchema)
   if (!body) return badRequest('Invalid user payload')
-  const passwordError = rejectsShortPassword(body.password)
+  // Sign-in trims what was typed, so the stored password is trimmed the same way.
+  const password = body.password?.trim()
+  const passwordError = rejectsShortPassword(password)
   if (passwordError) return passwordError
-  const ownerRoleError = rejectsOwnerRoleAssignment(body.roleId)
-  if (ownerRoleError) return ownerRoleError
+  const roleCapabilityError = await rejectsRoleAssignment(db, actor, body.roleId)
+  if (roleCapabilityError) return roleCapabilityError
 
   try {
     const user = await createUser(db, {
       email: body.email,
       displayName: body.displayName ?? body.email,
-      passwordHash: await hashPassword(body.password),
+      passwordHash: await hashPassword(password),
       roleId: body.roleId,
       status: body.status,
     })
@@ -151,7 +161,9 @@ async function handleUserPatch(
   const body = await readValidatedBody(req, UserPatchBodySchema)
   if (!body) return badRequest('Invalid user payload')
 
-  const passwordError = rejectsShortPassword(body.password)
+  // Sign-in trims what was typed, so the stored password is trimmed the same way.
+  const password = body.password?.trim()
+  const passwordError = rejectsShortPassword(password)
   if (passwordError) return passwordError
 
   const currentUser = await findUserById(db, userId)
@@ -164,8 +176,16 @@ async function handleUserPatch(
     return jsonResponse({ error: 'Only the owner can modify the owner account' }, { status: 403 })
   }
 
-  const ownerRoleError = rejectsOwnerRoleAssignment(body.roleId)
-  if (ownerRoleError) return ownerRoleError
+  // Managing a login must respect the same grant ceiling as assigning its role.
+  if ((body.email !== undefined || body.password !== undefined) &&
+      capabilitiesUserCannotGrant(actor, currentUser.capabilities).length) {
+    return jsonResponse({ error: 'Cannot change login credentials for a more privileged account' }, { status: 403 })
+  }
+
+  if (body.roleId !== undefined) {
+    const roleCapabilityError = await rejectsRoleAssignment(db, actor, body.roleId)
+    if (roleCapabilityError) return roleCapabilityError
+  }
 
   if (
     body.roleId !== undefined &&
@@ -194,7 +214,7 @@ async function handleUserPatch(
     const user = await updateUser(db, userId, {
       email: body.email,
       displayName: body.displayName,
-      passwordHash: body.password ? await hashPassword(body.password) : undefined,
+      passwordHash: password ? await hashPassword(password) : undefined,
       roleId: body.roleId,
       status: body.status,
     })
@@ -294,9 +314,10 @@ async function handleUserDelete(
 const USERS_PATH = `${CMS_API_PREFIX}/users`
 const USER_ITEM_PATTERN = /^\/admin\/api\/cms\/users\/([^/]+)$/
 
-const USERS_ROUTES: readonly Route<[AuthUser]>[] = [
+export const USERS_ROUTES: readonly Route<[AuthUser]>[] = [
   { method: 'GET', pattern: USERS_PATH, handler: handleListUsers },
   { method: 'POST', pattern: USERS_PATH, handler: handleCreateUser },
+  { method: 'POST', pattern: `${USERS_PATH}/invite`, handler: handleInviteUser },
   {
     method: 'PATCH',
     pattern: new RegExp(`^${USERS_PATH}/(?<id>[^/]+)$`),

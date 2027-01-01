@@ -1,5 +1,9 @@
+import { PAIR_FORM_ACTION } from '@core/members'
 import type { ModuleComponentProps } from '@core/module-engine'
+import { normalizeHtmlAttributes } from '@core/htmlAttributes'
+import { useCanvasHiddenAttribute, useCanvasHtmlAttributes } from '@modules/base/shared/useCanvasHtmlAttributes'
 import { normalizeIdentifierValue } from '@core/utils/identifier'
+import { submitUsesChildren } from './content'
 
 type FormProps = Record<string, unknown> & {
   formId: string
@@ -13,6 +17,7 @@ type LabelProps = Record<string, unknown> & {
 }
 
 type InputProps = Record<string, unknown> & {
+  multiple: boolean
   inputType: string
   name: string
   id: string
@@ -74,6 +79,7 @@ type FormMessageProps = Record<string, unknown> & {
   formId: string
   kind: 'status' | 'success' | 'error'
   text: string
+  htmlAttributes?: unknown
   editorPreviewState?: FormPreviewState
   editorPreviewSuccessMessage?: string
 }
@@ -86,8 +92,10 @@ export function FormEditor({ children, mcClassName, nodeWrapperProps, props }: M
   const formId = normalizeIdentifierValue(props.formId, 'form')
   return (
     <form
+      {...useCanvasHiddenAttribute(normalizeHtmlAttributes(props.htmlAttributes).hidden)}
       {...nodeWrapperProps}
       className={mcClassName}
+      onSubmit={props.memberAction === PAIR_FORM_ACTION ? event => event.preventDefault() : undefined}
       data-instatic-form-id={formId}
       data-instatic-form-editor-preview={previewState !== 'default' ? previewState : undefined}
       data-instatic-form-state={runtimeState !== 'default' ? runtimeState : undefined}
@@ -101,7 +109,7 @@ export function FormEditor({ children, mcClassName, nodeWrapperProps, props }: M
 export function LabelEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<LabelProps>) {
   const htmlFor = props.targetMode === 'explicit' && props.targetId ? props.targetId : undefined
   return (
-    <label {...nodeWrapperProps} className={mcClassName} htmlFor={htmlFor}>
+    <label {...useCanvasHtmlAttributes(props.htmlAttributes)} {...nodeWrapperProps} className={mcClassName} htmlFor={htmlFor}>
       {props.text}
     </label>
   )
@@ -110,13 +118,15 @@ export function LabelEditor({ mcClassName, nodeWrapperProps, props }: ModuleComp
 export function InputEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<InputProps>) {
   return (
     <input
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       type={props.inputType}
       name={props.name}
       id={props.id || undefined}
       placeholder={props.placeholder || undefined}
-      defaultValue={props.value || undefined}
+      defaultValue={props.inputType === 'file' ? undefined : props.value || undefined}
+      multiple={props.inputType === 'file' && props.multiple}
       required={props.required}
       disabled={props.disabled}
       readOnly={props.readOnly}
@@ -128,6 +138,7 @@ export function InputEditor({ mcClassName, nodeWrapperProps, props }: ModuleComp
 export function TextareaEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<TextareaProps>) {
   return (
     <textarea
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       name={props.name}
@@ -145,6 +156,7 @@ export function TextareaEditor({ mcClassName, nodeWrapperProps, props }: ModuleC
 export function SelectEditor({ children, mcClassName, nodeWrapperProps, props }: ModuleComponentProps<SelectProps>) {
   return (
     <select
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       name={props.name}
@@ -160,7 +172,7 @@ export function SelectEditor({ children, mcClassName, nodeWrapperProps, props }:
 
 export function OptionEditor({ nodeWrapperProps, props }: ModuleComponentProps<OptionProps>) {
   return (
-    <option {...nodeWrapperProps} value={props.value} disabled={props.disabled}>
+    <option {...useCanvasHtmlAttributes(props.htmlAttributes)} {...nodeWrapperProps} value={props.value} disabled={props.disabled}>
       {props.label}
     </option>
   )
@@ -168,7 +180,7 @@ export function OptionEditor({ nodeWrapperProps, props }: ModuleComponentProps<O
 
 export function OptionGroupEditor({ children, nodeWrapperProps, props }: ModuleComponentProps<OptionGroupProps>) {
   return (
-    <optgroup {...nodeWrapperProps} label={props.label} disabled={props.disabled}>
+    <optgroup {...useCanvasHtmlAttributes(props.htmlAttributes)} {...nodeWrapperProps} label={props.label} disabled={props.disabled}>
       {children}
     </optgroup>
   )
@@ -177,6 +189,7 @@ export function OptionGroupEditor({ children, nodeWrapperProps, props }: ModuleC
 export function CheckboxEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<ChoiceProps>) {
   return (
     <input
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       type="checkbox"
@@ -193,6 +206,7 @@ export function CheckboxEditor({ mcClassName, nodeWrapperProps, props }: ModuleC
 export function RadioEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<ChoiceProps>) {
   return (
     <input
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       type="radio"
@@ -206,17 +220,19 @@ export function RadioEditor({ mcClassName, nodeWrapperProps, props }: ModuleComp
   )
 }
 
-export function SubmitEditor({ mcClassName, nodeWrapperProps, props }: ModuleComponentProps<SubmitProps>) {
-  const formId = normalizeIdentifierValue(props.formId)
+export function SubmitEditor({ mcClassName, nodeWrapperProps, props, children }: ModuleComponentProps<SubmitProps>) {
+  const formId = normalizeIdentifierValue(props.formId ?? '')
+  const childCount = Array.isArray(children) ? children.length : children != null ? 1 : 0
   return (
     <button
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
-      type="button"
+      type="submit"
       disabled={props.disabled}
       form={formId || undefined}
     >
-      {props.label}
+      {submitUsesChildren(childCount) ? children : props.label}
     </button>
   )
 }
@@ -230,6 +246,7 @@ export function FormMessageEditor({ mcClassName, nodeWrapperProps, props }: Modu
     : props.text
   return (
     <div
+      {...useCanvasHtmlAttributes(props.htmlAttributes)}
       {...nodeWrapperProps}
       className={mcClassName}
       data-instatic-form-message={props.kind}

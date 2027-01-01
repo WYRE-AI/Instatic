@@ -6,11 +6,15 @@
 // relative paths and never through this barrel.
 
 export { publishPage } from './render'
-export type { PublishedRuntimePackageImportmap, EntryMetaOverrides } from './render'
+export type { PublishedRuntimePackageImportmap } from './render'
+export type { DocumentMetaOverride } from './headTags'
+export { serializeJsonLd } from './headTags'
 
-export { renderNode, resolveSpecialRenderer, getSpecialRendererModuleIds } from './renderNode'
+export { isHiddenFromRender, renderNode, resolveSpecialRenderer, getSpecialRendererModuleIds } from './renderNode'
 
-export { collectHoleSubtreeModuleIds } from './holeSubtreeModules'
+export { collectHoleSubtreeAssets } from './holeSubtreeModules'
+export { findDynamicNodeIds, subtreeDependsOnMember } from './dynamicDetection'
+export { showWhenPathsAllow, showWhenPathsAreGated, showWhenPathsTo } from './showWhenGate'
 
 export type {
   RenderConfig,
@@ -26,13 +30,19 @@ export {
   createBaseCspPlan,
   cspMetaTag,
   parseCspContent,
+  insertAfterCspMeta,
   rewriteCspMeta,
   serializeCsp,
   setCspDirective,
+  restoreCspMeta,
 } from './cspPlan'
 
 
 export { escapeHtml, isSafeUrl, safeUrl, sanitiseCssValue } from './utils'
+
+export { htmlAttributesAttr } from './htmlAttributesEmit'
+
+export { injectNodeInlineStyles, injectNodeClassIds } from './classInjection'
 
 export {
   bagToCSS,
@@ -70,6 +80,7 @@ export { buildSiteFrameworkCss, generateFrameworkCss } from './frameworkCss'
 export { collectUserStylesheetCss } from './userStylesheets'
 
 export { PUBLISHER_RESET_CSS } from './reset'
+export { PUBLISHER_LAYERED_RESET_CSS, inFrameworkLayer } from './baselineLayers'
 
 export { resolveAutoSizes } from './sizesResolver'
 

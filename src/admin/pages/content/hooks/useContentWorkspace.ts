@@ -10,11 +10,13 @@ import {
   publishCmsDataRow,
   saveCmsDataRowDraft,
   updateCmsDataRowAuthor,
+  setCmsDataRowPublishedAt,
   updateCmsDataRowTable,
   updateCmsDataTable,
   updateCmsDataRowStatus,
 } from '@core/persistence'
 import { useWorkspaceLayout } from '@admin/state/workspaceLayout'
+import { isMobileViewport } from '@admin/lib/mobileViewport'
 import type {
   DataTable,
   DataRow,
@@ -78,12 +80,22 @@ export function useContentWorkspace({
   const selectedCollection = collections.find((collection) => collection.id === selectedCollectionId) ?? null
   const contentLoading = loading || entriesLoading
 
+  // The selection usually holds the stored row, but `createUntitledEntry`
+  // deliberately selects an editor-local *view* of it whose title is blank so
+  // the title field shows its placeholder instead of pre-filling "Untitled".
+  // That view must never reach the sidebar list, which has to show the stored
+  // title. Keeping the stored row here lets the list rebuild from the real row
+  // while the editor keeps its view, and leaves an MCP save — where the
+  // selection genuinely IS the newer row — merging as before.
+  const editorViewRef = useRef<{ id: string; storedRow: DataRow } | null>(null)
+
   // Exception #1: referenced in deep-link effect B's dependency array, so it
   // needs a stable identity for react-hooks/exhaustive-deps.
   const selectEntry = useCallback((entry: DataRow | null) => {
     selectedEntryRef.current = entry
+    editorViewRef.current = null
     setSelectedEntry(entry)
-    if (entry) setRightPanel({ collapsed: false })
+    if (entry && !isMobileViewport()) setRightPanel({ collapsed: false })
   }, [setRightPanel])
 
   useEffect(() => {
@@ -114,6 +126,7 @@ export function useContentWorkspace({
 
   const updateSelectedEntry = (entry: DataRow) => {
     selectedEntryRef.current = entry
+    editorViewRef.current = null
     setSelectedEntry(entry)
     setEntries((current) => updateRowList(current, entry))
   }
@@ -222,8 +235,12 @@ export function useContentWorkspace({
           ? current
           : serverSelected ?? nextEntries[0] ?? null
         selectedEntryRef.current = nextSelected
-        setEntries(currentChangedDuringLoad && nextSelected
-          ? updateRowList(nextEntries, nextSelected)
+        const editorView = editorViewRef.current
+        const listRow = currentIsInTable && editorView && current.id === editorView.id
+          ? editorView.storedRow
+          : nextSelected
+        setEntries(currentChangedDuringLoad && listRow
+          ? updateRowList(nextEntries, listRow)
           : nextEntries)
         setSelectedEntry(nextSelected)
       } catch (err) {
@@ -333,12 +350,14 @@ export function useContentWorkspace({
 
   const createUntitledEntry = async () => {
     if (!selectedCollection) return null
-    const nextSlug = entries.length === 0 ? 'untitled' : `untitled-${entries.length + 1}`
+    // The server picks the free slug. The loaded list cannot: it may still be
+    // loading, be filtered to the caller's own rows, or already be out of date.
     const row = await createCmsDataRow(selectedCollection.id, {
       cells: {
         title: 'Untitled',
-        slug: nextSlug,
+        slug: 'untitled',
       },
+      allocateSlug: true,
     })
     // Keep "Untitled" stored on the server + visible in the sidebar list, but
     // hand the editor a draft view with an empty title so the title field
@@ -349,6 +368,7 @@ export function useContentWorkspace({
     const draftRow: DataRow = { ...row, cells: { ...row.cells, title: '' } }
     setEntries((current) => updateRowList(current, row))
     selectEntry(draftRow)
+    editorViewRef.current = { id: draftRow.id, storedRow: row }
     return draftRow
   }
 
@@ -358,6 +378,7 @@ export function useContentWorkspace({
     if (!collection) throw new Error('Collection not found')
     const duplicated = await createCmsDataRow(entry.tableId, {
       cells: buildDuplicateRowCells(collection, entry, entries),
+      allocateSlug: true,
     })
     setEntries((current) => updateRowList(current, duplicated))
     selectEntry(duplicated)
@@ -486,6 +507,17 @@ export function useContentWorkspace({
     return updatedRow
   }
 
+  const updateEntryPublishedAt = async (
+    entry: DataRow,
+    publishedAtIso: string | null,
+  ) => {
+    setError(null)
+    const updatedRow = await setCmsDataRowPublishedAt(entry.id, publishedAtIso)
+    setEntries((current) => updateRowList(current, updatedRow))
+    if (selectedEntry?.id === entry.id) selectEntry(updatedRow)
+    return updatedRow
+  }
+
   const moveEntryToCollection = async (
     entry: DataRow,
     tableId: string,
@@ -547,6 +579,7 @@ export function useContentWorkspace({
     publishEntry,
     updateEntryStatus,
     updateEntryAuthor,
+    updateEntryPublishedAt,
     moveEntryToCollection,
     moveSelectedEntryToCollection,
   }

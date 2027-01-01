@@ -2,6 +2,7 @@ import { extname, resolve, sep } from 'node:path'
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib'
 import { readdirSync } from 'node:fs'
 import { SESSION_COOKIE_NAME } from './auth/tokens'
+import { uploadedAssetCacheControl } from './publish/assetVersion'
 
 const MIME_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
@@ -13,6 +14,7 @@ const MIME_TYPES: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.map': 'application/json; charset=utf-8',
   '.mp4': 'video/mp4',
+  '.avif': 'image/avif',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.webm': 'video/webm',
@@ -135,6 +137,25 @@ export async function serveStaticFile(
     : 'no-cache'
   const mime = contentType(filePath)
 
+  // `no-cache` means "revalidate before reuse", which only saves bytes when
+  // the response carries a validator. Without one, every editor preview
+  // reload re-downloaded every image and font in full.
+  const validators = fileValidators(file.size, file.lastModified)
+  if (req && isNotModified(req, validators, file.lastModified)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        // Upload hardening needs the MIME even without a response body;
+        // otherwise revalidation turns inert images into attachments.
+        'content-type': mime,
+        'cache-control': cacheControl,
+        ...validators,
+        // Same `vary` as the 200 this revalidates (compressed bodies only).
+        ...(isCompressible(filePath, file.size) ? { 'vary': 'accept-encoding' } : {}),
+      },
+    })
+  }
+
   const buffer = await file.arrayBuffer()
   const bytes = new Uint8Array(buffer) as ResponseBytes
   const acceptEncoding = req?.headers.get('accept-encoding') ?? null
@@ -153,6 +174,7 @@ export async function serveStaticFile(
         // Tells caches the response varies based on the request encoding,
         // so a gzip-only client doesn't get served a cached brotli payload.
         'vary': 'accept-encoding',
+        ...validators,
       },
     })
   }
@@ -161,8 +183,37 @@ export async function serveStaticFile(
     headers: {
       'content-type': mime,
       'cache-control': cacheControl,
+      ...validators,
     },
   })
+}
+
+/**
+ * Weak ETag from size + mtime: any rewrite of the file (a media replace that
+ * keeps its path, a redeploy) changes it. Weak, because the same validator
+ * covers the identity, gzip and brotli bodies.
+ */
+function fileValidators(size: number, mtimeMs: number): { etag: string; 'last-modified': string } {
+  return {
+    etag: `W/"${size.toString(36)}-${Math.floor(mtimeMs).toString(36)}"`,
+    'last-modified': new Date(mtimeMs).toUTCString(),
+  }
+}
+
+/** RFC 9110 §13.1: `If-None-Match` wins; `If-Modified-Since` only without it. */
+function isNotModified(req: Request, validators: { etag: string }, mtimeMs: number): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false
+  const ifNoneMatch = req.headers.get('if-none-match')
+  if (ifNoneMatch !== null) {
+    const opaque = (tag: string) => tag.trim().replace(/^W\//, '')
+    const current = opaque(validators.etag)
+    return ifNoneMatch.split(',').some((tag) => tag.trim() === '*' || opaque(tag) === current)
+  }
+  const ifModifiedSince = req.headers.get('if-modified-since')
+  if (ifModifiedSince === null) return false
+  const since = Date.parse(ifModifiedSince)
+  // HTTP dates have whole-second precision.
+  return Number.isFinite(since) && Math.floor(mtimeMs / 1000) * 1000 <= since
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +600,7 @@ const INERT_UPLOAD_MIMES = new Set([
   'image/png',
   'image/gif',
   'image/webp',
+  'image/avif',
   'video/mp4',
   'video/webm',
 ])
@@ -588,4 +640,33 @@ export function hardenUploadResponse(response: Response): Response {
     statusText: response.statusText,
     headers,
   })
+}
+
+/**
+ * Headers for a hardened response under `/uploads/plugins/<id>/<version>/...`.
+ *
+ * The editor's preview iframe loads plugin bundles with
+ * `sandbox="allow-scripts"` (no `allow-same-origin`), which puts the iframe in
+ * an opaque origin — module fetches across that boundary need CORS. Plugin
+ * assets are distribution code (frontend bundles, plugin-shipped images), so
+ * allow-all is correct here. Non-plugin uploads stay default-deny.
+ *
+ * A published page links a plugin file as `...?v=<content version>`. While
+ * `v` names the file on disk the browser may keep it; any other request (the
+ * editor, an older page, a reinstall of different bytes) revalidates.
+ */
+export async function openPluginUploadResponse(
+  hardened: Response,
+  uploadsDir: string,
+  pathname: string,
+  url: URL,
+): Promise<Response> {
+  const headers = new Headers(hardened.headers)
+  headers.set('access-control-allow-origin', '*')
+  headers.set('cross-origin-resource-policy', 'cross-origin')
+  const urlVersion = url.searchParams.get('v')
+  const filePath = urlVersion ? resolveStaticPath(uploadsDir, pathname.slice('/uploads'.length)) : null
+  const cacheControl = urlVersion && filePath ? await uploadedAssetCacheControl(filePath, urlVersion) : null
+  if (cacheControl) headers.set('cache-control', cacheControl)
+  return new Response(hardened.body, { status: hardened.status, statusText: hardened.statusText, headers })
 }

@@ -26,6 +26,10 @@ import { Switch } from '@ui/components/Switch'
 import { pushToast } from '@ui/components/Toast'
 import { assignRailAccents, railTintVar } from '@ui/railAccent'
 import { getExportSummary, submitSiteBundleExport } from '@core/persistence/cmsTransfer'
+import { useCurrentAdminUser } from '@admin/sessionContext'
+import { canReadMedia, hasCapability } from '@admin/access'
+import { MAIN_BRANCH_ID } from '@core/branches'
+import { useActiveBranchId } from '@admin/state/branchStore'
 import { listCmsDataRows } from '@core/persistence/cmsData'
 import { isAbortError } from '@core/http'
 import { getErrorMessage } from '@core/utils/errorMessage'
@@ -173,8 +177,13 @@ export function ExportDialog({
   selectedRowIds = [],
   initialScope = 'all',
 }: ExportDialogProps) {
+  // The server leaves out what the user cannot open.
+  const user = useCurrentAdminUser()
+  const mayExportShell = user === null || hasCapability(user, 'site.read')
+  const mayExportMedia = user === null || canReadMedia(user)
+
   // ── Selection state ───────────────────────────────────────────────────────
-  const [siteShell, setSiteShell] = useState(true)
+  const [siteShell, setSiteShell] = useState(mayExportShell)
   const [includeMedia, setIncludeMedia] = useState(true)
   const [includeMediaFolders, setIncludeMediaFolders] = useState(true)
   const [includeRedirects, setIncludeRedirects] = useState(true)
@@ -194,6 +203,7 @@ export function ExportDialog({
   const requestedTablesRef = useRef<Set<string>>(new Set())
 
   const [summary, setSummary] = useState<ExportSummary | null>(null)
+  const activeBranchId = useActiveBranchId()
   const [exporting, setExporting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -202,7 +212,7 @@ export function ExportDialog({
   if (open !== prevOpen) {
     setPrevOpen(open)
     if (open) {
-      setSiteShell(true)
+      setSiteShell(mayExportShell)
       setIncludeMedia(true)
       setIncludeMediaFolders(true)
       setIncludeRedirects(true)
@@ -274,13 +284,15 @@ export function ExportDialog({
     includeSite: siteShell,
     includeMediaFolders,
     includeRedirects,
+    // The download is a form POST without the branch header: name the branch.
+    ...(activeBranchId === MAIN_BRANCH_ID ? {} : { branchId: activeBranchId }),
   }
 
   const estimate = useExportEstimate(open ? request : null)
 
   // ── Category list (left navigator) ─────────────────────────────────────────
   const baseCategories: ExportCategory[] = [
-    { id: 'shell', kind: 'shell', label: 'Theme & settings', count: null, available: true, included: siteShell },
+    { id: 'shell', kind: 'shell', label: 'Theme & settings', count: null, available: mayExportShell, included: siteShell },
     ...tables.map<ExportCategory>((table) => {
       const pick = picks.get(table.id) ?? 'all'
       return {
@@ -356,7 +368,7 @@ export function ExportDialog({
   }
 
   function selectAll() {
-    setSiteShell(true)
+    setSiteShell(mayExportShell)
     setPicks(() => new Map(tables.map((t) => [t.id, 'all' as TablePick])))
     if (summary === null || summary.media > 0) setIncludeMedia(true)
     if (summary === null || summary.mediaFolders > 0) setIncludeMediaFolders(true)
@@ -464,6 +476,7 @@ export function ExportDialog({
           ) : active ? (
             <SimpleDetail
               category={active}
+              mayExportMedia={mayExportMedia}
               onToggle={(next) => setSimpleIncluded(active.kind, next)}
             />
           ) : null}
@@ -552,12 +565,13 @@ function TableDetail({ table, tint, pick, rows, loading, onToggleRow, onAll, onN
 
 interface SimpleDetailProps {
   category: ExportCategory & { tint: string }
+  mayExportMedia: boolean
   onToggle: (next: boolean) => void
 }
 
-function SimpleDetail({ category, onToggle }: SimpleDetailProps) {
+function SimpleDetail({ category, mayExportMedia, onToggle }: SimpleDetailProps) {
   const Icon = CATEGORY_ICON[category.kind]
-  const meta = detailMeta(category)
+  const meta = detailMeta(category, mayExportMedia)
 
   return (
     <>
@@ -598,7 +612,9 @@ function SimpleDetail({ category, onToggle }: SimpleDetailProps) {
 // Per-category microcopy (non-table categories)
 // ---------------------------------------------------------------------------
 
-function detailMeta(category: ExportCategory): { sub: string; lines: string[]; empty: string } {
+const NO_MEDIA_ACCESS = 'Your role cannot open the media library, so it is not exported.'
+
+function detailMeta(category: ExportCategory, mayExportMedia: boolean): { sub: string; lines: string[]; empty: string } {
   switch (category.kind) {
     case 'shell':
       return {
@@ -609,7 +625,7 @@ function detailMeta(category: ExportCategory): { sub: string; lines: string[]; e
           'Global classes & style rules',
           'Fonts, site files & runtime config',
         ],
-        empty: '',
+        empty: 'Your role cannot open the site, so its theme and settings are not exported.',
       }
     case 'media': {
       const count = category.count
@@ -618,7 +634,7 @@ function detailMeta(category: ExportCategory): { sub: string; lines: string[]; e
           ? 'Uploaded images, video and files — embedded so they transfer intact.'
           : `${plural(count, 'file', 'files')} embedded with their bytes — images and video transfer intact.`,
         lines: ['Image & video variants regenerate automatically after import.'],
-        empty: 'No media uploaded yet — nothing to export here.',
+        empty: mayExportMedia ? 'No media uploaded yet — nothing to export here.' : NO_MEDIA_ACCESS,
       }
     }
     case 'mediaFolders': {
@@ -628,7 +644,7 @@ function detailMeta(category: ExportCategory): { sub: string; lines: string[]; e
           ? 'The media library folder tree and each asset’s folder.'
           : `${plural(count, 'folder', 'folders')} — the library tree and where each asset lives.`,
         lines: [],
-        empty: 'No folders yet — the library is flat.',
+        empty: mayExportMedia ? 'No folders yet — the library is flat.' : NO_MEDIA_ACCESS,
       }
     }
     case 'redirects': {

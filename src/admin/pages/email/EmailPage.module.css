@@ -1,0 +1,238 @@
+.templateEditor {
+  display: grid;
+  align-content: start;
+  gap: var(--space-l);
+  min-width: 0;
+}
+
+.defaultsForm {
+  display: grid;
+  gap: var(--space-2xl);
+  min-width: 0;
+  padding: var(--space-4xl);
+  border-radius: var(--card-radius);
+  background: var(--bg-surface-2);
+}
+
+.connectorSetup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr);
+  gap: var(--space-7xl);
+  align-items: start;
+}
+
+.setupHeading {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-l);
+}
+
+.setupHeading h2 {
+  margin: 0;
+  color: var(--text-bright);
+  font-size: var(--text-2xl);
+}
+
+.setupHeading p {
+  margin: var(--space-xs) 0 0;
+  color: var(--text-muted);
+  font-size: var(--text-s);
+  line-height: 1.5;
+}
+
+.templatesLayout {
+  display: grid;
+  grid-template-columns: clamp(204px, 21%, 256px) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-5xl);
+}
+
+.templateSidebar {
+  position: sticky;
+  top: var(--space-l);
+  display: grid;
+  align-content: start;
+  gap: var(--space-3xl);
+  max-height: calc(100dvh - 100px);
+  overflow-y: auto;
+  padding: var(--space-2xl);
+  border-radius: var(--card-radius);
+  background: var(--bg-surface-2);
+}
+
+.templateSidebar .templateRow {
+  justify-content: space-between;
+  height: auto;
+  min-height: var(--control-height);
+  gap: var(--space-s);
+  padding: var(--space-xs) var(--space-s);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.templateRow small {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.groupIcon {
+  --group-accent: var(--text-muted);
+
+  display: inline-flex;
+  color: var(--group-accent);
+}
+
+.templatePicker { display: none; }
+.templateEditor { gap: var(--space-2xl); }
+.templateEditor > header { flex-wrap: wrap; }
+
+.defaultsLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 32%);
+  align-items: start;
+  gap: var(--space-px);
+}
+
+@media (max-width: 760px) {
+  .defaultsLayout, .connectorSetup { grid-template-columns: minmax(0, 1fr); }
+  .templatesLayout { grid-template-columns: minmax(0, 1fr); }
+  .templateSidebar { display: none; }
+  .templatePicker { display: block; }
+}
+
+.deliveryStatus {
+  display: grid;
+  align-content: start;
+  gap: var(--space-px);
+  min-width: 0;
+}
+
+/* ── Delivery mode tile (Defaults) ───────────────────────────────────────── */
+.modeTile {
+  --modeColor: var(--text-subtle);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-l);
+  padding: var(--space-4xl);
+  border-radius: var(--card-radius);
+  background: var(--bg-surface-2);
+}
+
+.modeTile[data-mode="send"] {
+  --modeColor: var(--success);
+}
+
+.modeTile[data-mode="capture"] {
+  --modeColor: var(--warning);
+}
+
+.modeTile[data-mode="off"] {
+  --modeColor: var(--danger);
+}
+
+.modeDot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  margin-top: 0.45em;
+  border-radius: var(--radius-pill);
+  background: var(--modeColor);
+}
+
+.modeTitle {
+  margin: 0 0 var(--space-4xs);
+  font-size: var(--text-m);
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.modeBody {
+  margin: 0;
+  font-size: var(--text-s);
+  line-height: 1.5;
+  color: var(--text-subtle);
+}
+
+.defaultsActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-m);
+}
+
+/* ── Template editor ─────────────────────────────────────────────────────── */
+.sendingSwitch {
+  gap: var(--space-s);
+  color: var(--text-bright);
+  font-size: var(--text-s);
+}
+
+.warning {
+  margin: 0;
+  font-size: var(--text-s);
+  line-height: 1.5;
+  color: var(--warning-text);
+}
+
+/* ── Test-send and secret dialogs ────────────────────────────────────────── */
+.testDialog {
+  display: grid;
+  gap: var(--space-2xl);
+}
+
+.field {
+  display: grid;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.field > label {
+  font-size: var(--text-s);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.hint {
+  margin: 0;
+  font-size: var(--text-s);
+  line-height: 1.5;
+  color: var(--text-subtle);
+}
+
+/* SMTP service picker: one button per well-known mail service. */
+.presetRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-s);
+}
+
+/* Logo, then name: the gap is the only thing this changes on the button. */
+.presetRow .presetButton {
+  gap: var(--space-s);
+  padding-inline: var(--space-l);
+}
+
+.formGroup { display: grid; gap: var(--space-2xl); }
+
+.formHeading {
+  display: grid;
+  gap: var(--space-2xs);
+  margin-top: var(--space-2xl);
+}
+
+.formHeading h2 {
+  margin: 0;
+  color: var(--text-bright);
+  font-size: var(--text-l);
+  font-weight: 600;
+}
+
+.formHeading p {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--text-m);
+  line-height: 1.5;
+}

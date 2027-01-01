@@ -125,7 +125,7 @@ test.describe.serial('capability boundaries', () => {
       await personaPage.getByLabel('Search class style properties to add').fill('font size')
       const fontSizeInput = personaPage
         .getByTestId('css-property-row-fontSize')
-        .getByLabel('Font size')
+        .getByRole('textbox', { name: 'Font size', exact: true })
       await fontSizeInput.fill('23px')
       await fontSizeInput.blur()
       await expect(editableText).toHaveCSS('font-size', '23px')
@@ -363,9 +363,13 @@ test.describe.serial('media capability boundaries', () => {
       const trashMenu = personaPage.getByRole('menu', { name: 'Media item options' })
       await expect(trashMenu.getByText('Restore')).toHaveCount(0)
       await expect(trashMenu.getByRole('menuitem', { name: 'Delete' })).toBeVisible()
+      // Purging cannot be undone, so the Trash menu asks before it happens.
+      await trashMenu.getByRole('menuitem', { name: 'Delete' }).click()
+      const purgeConfirm = personaPage.getByRole('alertdialog', { name: `Delete "${deleteFilename}" permanently?` })
+      await expect(purgeConfirm).toBeVisible()
       await Promise.all([
         waitForMediaDelete(personaPage),
-        trashMenu.getByRole('menuitem', { name: 'Delete' }).click(),
+        purgeConfirm.getByRole('button', { name: 'Delete permanently' }).click(),
       ])
       await expect(personaPage.getByRole('button', { name: `Open ${deleteFilename}` })).toHaveCount(0)
       await expect(personaPage.getByText('Trash is empty')).toBeVisible()
@@ -519,9 +523,17 @@ test.describe.serial('content row move capability boundaries', () => {
       await createContentCollection(ownerPage, targetCollectionName, 'Target item')
       await createContentEntry(ownerPage, sourceCollectionName, 'Source item', entryTitle)
 
-      await createRole(ownerPage, personas.editor.roleName, ['Edit any content'])
+      // Reading a collection's rows needs a table-read capability on top of
+      // the content one (GHSA-x69h) — without it the explorer shows nothing
+      // and neither persona can get as far as the move controls this spec is
+      // actually about.
+      await createRole(ownerPage, personas.editor.roleName, [
+        'Edit any content',
+        'Browse custom tables',
+      ])
       await createRole(ownerPage, personas.mover.roleName, [
         'Edit any content',
+        'Browse custom tables',
         'Move rows between tables',
       ])
       for (const persona of Object.values(personas)) {
@@ -1019,14 +1031,16 @@ test.describe.serial('AI capability boundaries', () => {
   }) => {
     await withPersona(browser, personas.providerManager, async (personaPage) => {
       await openAiWorkspace(personaPage)
-      await expect(personaPage.getByRole('tab', { name: 'Providers' })).toBeVisible()
-      await expect(personaPage.getByRole('tab', { name: 'Defaults' })).toBeVisible()
-      await expect(personaPage.getByRole('tab', { name: 'Audit' })).toHaveCount(0)
-      await expect(personaPage.getByRole('heading', { name: 'Credentials' })).toBeVisible()
-      await expect(personaPage.getByRole('button', { name: 'Add credential' })).toBeVisible()
+      await expect(personaPage.getByTestId('ai-nav-providers')).toBeVisible()
+      await expect(personaPage.getByTestId('ai-nav-defaults')).toBeVisible()
+      await expect(personaPage.getByTestId('ai-nav-audit')).toHaveCount(0)
+      // A fresh install lists only the provider catalog; the Credentials
+      // section appears once a credential exists.
+      await expect(personaPage.getByRole('heading', { name: 'Add provider' })).toBeVisible()
+      await expect(personaPage.getByRole('button', { name: /^Ollama\b/ })).toBeVisible()
 
-      await personaPage.getByRole('tab', { name: 'Defaults' }).click()
-      await expect(personaPage.getByRole('heading', { name: 'Per-scope defaults' })).toBeVisible()
+      await personaPage.getByTestId('ai-nav-defaults').click()
+      await expect(personaPage.getByRole('heading', { name: 'Defaults', exact: true })).toBeVisible()
       await expect(personaPage.getByRole('heading', { name: 'Usage audit' })).toHaveCount(0)
     })
   })
@@ -1036,13 +1050,13 @@ test.describe.serial('AI capability boundaries', () => {
   }) => {
     await withPersona(browser, personas.auditor, async (personaPage) => {
       await openAiWorkspace(personaPage)
-      await expect(personaPage.getByRole('tab', { name: 'Audit' })).toBeVisible()
-      await expect(personaPage.getByRole('tab', { name: 'Providers' })).toHaveCount(0)
-      await expect(personaPage.getByRole('tab', { name: 'Defaults' })).toHaveCount(0)
+      await expect(personaPage.getByTestId('ai-nav-audit')).toBeVisible()
+      await expect(personaPage.getByTestId('ai-nav-providers')).toHaveCount(0)
+      await expect(personaPage.getByTestId('ai-nav-defaults')).toHaveCount(0)
       await expect(personaPage.getByRole('heading', { name: 'Usage audit' })).toBeVisible()
       await expect(personaPage.getByLabel('Audit range')).toBeVisible()
       await expect(personaPage.getByRole('button', { name: 'Add credential' })).toHaveCount(0)
-      await expect(personaPage.getByRole('heading', { name: 'Per-scope defaults' })).toHaveCount(0)
+      await expect(personaPage.getByRole('heading', { name: 'Defaults', exact: true })).toHaveCount(0)
     })
   })
 })
@@ -1069,7 +1083,7 @@ async function createRole(
   capabilityLabels: readonly string[],
 ): Promise<void> {
   await page.goto('/admin/users')
-  await page.getByRole('button', { name: 'Roles', exact: true }).click()
+  await page.getByRole('tab', { name: 'Roles', exact: true }).click()
   await page.getByRole('button', { name: 'Create Role', exact: true }).click()
 
   const dialog = page.getByRole('dialog', { name: 'Create Role' })
@@ -1207,7 +1221,7 @@ async function openPluginsWorkspace(page: Page): Promise<void> {
 
 async function openAiWorkspace(page: Page): Promise<void> {
   await page.goto('/admin/ai')
-  await expect(page.getByRole('heading', { name: 'AI', exact: true })).toBeVisible({
+  await expect(page.getByRole('tablist', { name: 'AI settings' })).toBeVisible({
     timeout: 20_000,
   })
 }

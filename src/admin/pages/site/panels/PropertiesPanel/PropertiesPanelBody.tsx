@@ -20,6 +20,7 @@
  */
 import { useState } from 'react'
 import { EmptyState } from '@ui/components/EmptyState'
+import { useEditorStore } from '@site/store/store'
 import { useEditorPermissions } from '@site/editorPermissionsContext'
 import type { AnyModuleDefinition } from '@core/module-engine'
 import type { StyleRule, PageNode } from '@core/page-tree'
@@ -28,6 +29,10 @@ import type { ActiveDocument } from '../../store/slices/uiSlice'
 import { Button } from '@ui/components/Button'
 import { ClassPicker, type ClassPickerHandle } from './ClassPicker'
 import { StyleSurface } from './StyleSurface'
+import { readShowWhen } from '@core/members'
+import { readShowIf } from '@core/templates'
+import { ShowWhenControl } from './ShowWhenControl'
+import { ShowIfControl } from './ShowIfControl'
 import { HtmlAttributesPanel } from './HtmlAttributesPanel'
 import { ComponentRefView } from './ComponentRefView'
 import { ComponentParamsOverview } from './ComponentParamsOverview'
@@ -43,7 +48,6 @@ interface PropertiesPanelBodyProps {
   selectedSelectorClassId: string | null
   selectedSelectorClassIds: string[]
   isSelectorMultiSelect: boolean
-  activeBreakpointId: string | undefined
   isMultiSelect: boolean
   selectedNodeIds: string[]
   selectedNode: PageNode | null
@@ -58,7 +62,7 @@ interface PropertiesPanelBodyProps {
   onFocusClassPicker: () => void
 }
 
-type NodeInspectorView = 'styles' | 'attributes'
+type NodeInspectorView = 'styles' | 'attributes' | 'visibility'
 
 export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.ReactNode {
   const {
@@ -66,7 +70,6 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
     selectedSelectorClassId,
     selectedSelectorClassIds,
     isSelectorMultiSelect,
-    activeBreakpointId,
     isMultiSelect,
     selectedNodeIds,
     selectedNode,
@@ -81,6 +84,8 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
     onFocusClassPicker,
   } = props
   const permissions = useEditorPermissions()
+  // Visibility rules and components belong to pages. Of the attributes, an email has the description of a picture.
+  const isEmail = useEditorStore((s) => s.editorSurface === 'email')
   const [activeNodeView, setActiveNodeView] = useState<NodeInspectorView>('styles')
 
   // Selector multi-selection (Selectors panel checkboxes) takes priority — the
@@ -91,7 +96,7 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
 
   if (selectedSelectorClass) {
     return (
-      <SelectorInspector cls={selectedSelectorClass} activeBreakpointId={activeBreakpointId} />
+      <SelectorInspector cls={selectedSelectorClass} />
     )
   }
 
@@ -136,16 +141,23 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
   // ConvertToComponentButton is structural (it adds a new VC to the registry
   // and replaces the selected subtree with a ref) — gate on structure.
   const showConvertToComponent =
-    permissions.canEditStructure && canComponentizeNode(activeDocument, selectedNode)
+    !isEmail && permissions.canEditStructure && canComponentizeNode(activeDocument, selectedNode)
+
+  // Any stored rule counts, a broken one too: it hides the element from everyone.
+  const hasVisibilityRule =
+    readShowWhen(selectedNode.props) !== null || readShowIf(selectedNode.props) !== null
+
+  const showNodeViews = !isEmail || selectedNode.moduleId === 'base.image'
+  const nodeView = showNodeViews && !(isEmail && activeNodeView === 'visibility') ? activeNodeView : 'styles'
 
   return (
     <div className={styles.nodeArea}>
-      <nav className={styles.nodeViewSwitcher} aria-label="Element options">
+      {showNodeViews && <nav className={styles.nodeViewSwitcher} aria-label="Element options">
         <Button
           variant="ghost"
           size="xs"
           className={styles.nodeViewButton}
-          active={activeNodeView === 'styles'}
+          active={nodeView === 'styles'}
           onClick={() => setActiveNodeView('styles')}
         >
           Styles
@@ -154,16 +166,28 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
           variant="ghost"
           size="xs"
           className={styles.nodeViewButton}
-          active={activeNodeView === 'attributes'}
+          active={nodeView === 'attributes'}
           onClick={() => setActiveNodeView('attributes')}
         >
           Attributes
         </Button>
-      </nav>
+        {!isEmail && <Button
+          variant="ghost"
+          size="xs"
+          className={styles.nodeViewButton}
+          active={nodeView === 'visibility'}
+          onClick={() => setActiveNodeView('visibility')}
+        >
+          Visibility
+          {hasVisibilityRule && (
+            <span className={styles.nodeViewDot} role="img" aria-label="A rule is set" />
+          )}
+        </Button>}
+      </nav>}
 
       {/* ClassPicker — always visible to style-edit-capable callers. Hidden
           for content-only Clients. */}
-      {activeNodeView === 'styles' && (permissions.canEditStyle || showConvertToComponent) && (
+      {nodeView === 'styles' && (permissions.canEditStyle || showConvertToComponent) && (
         <div className={styles.headerClassPicker}>
           {permissions.canEditStyle ? (
             <ClassPicker
@@ -182,23 +206,35 @@ export function PropertiesPanelBody(props: PropertiesPanelBodyProps): React.Reac
       )}
 
       {/* Unified StyleSurface: Module section + CSS sections (scroll-anchor) */}
-      {activeNodeView === 'styles' ? (
+      {nodeView === 'styles' ? (
         <StyleSurface
           definition={definition}
           activeClass={activeClass}
           activeClassId={activeClassId}
-          activeBreakpointId={activeBreakpointId}
           nodeId={selectedNodeId}
           inlineStyles={selectedNode.inlineStyles}
           moduleContent={moduleTabContent}
           onFocusClassPicker={onFocusClassPicker}
         />
-      ) : (
+      ) : nodeView === 'attributes' ? (
         <HtmlAttributesPanel
           nodeId={selectedNode.id}
           htmlAttributes={selectedNode.props.htmlAttributes}
           readOnly={!permissions.canEditStructure}
         />
+      ) : (
+        <>
+          <ShowWhenControl
+            nodeId={selectedNode.id}
+            props={selectedNode.props}
+            readOnly={!permissions.canEditStructure}
+          />
+          <ShowIfControl
+            nodeId={selectedNode.id}
+            props={selectedNode.props}
+            readOnly={!permissions.canEditStructure}
+          />
+        </>
       )}
     </div>
   )

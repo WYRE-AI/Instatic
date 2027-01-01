@@ -8,14 +8,20 @@ The server is a single `Bun.serve` process that boots the DB, runs migrations, a
 
 ## TL;DR
 
-- **Entrypoint:** `server/index.ts` (boots DB → migrations → role sync → plugin activation → `Bun.serve`).
+- **Entrypoint:** `server/index.ts` (boots DB → migrations → role sync → plugin activation → `Bun.serve`). Its first act is `unsupportedBunWarning(Bun.version)` from `server/bunVersion.ts`: when the runtime is outside `SUPPORTED_BUN_RANGE` (a constant mirroring `engines.bun`, gated by `bunVersion.test.ts`) it logs one `[server]` warning and boots anyway. The dev launchers use the same module's `devStackBunError` and refuse a Bun older than 1.4.1.
 - **Router:** `server/router.ts` — ordered route table, first-match wins. Each route is a `tryServeX(req, runtime, url, pathname)` function returning `Response | null`.
 - **CMS API:** every `/admin/api/cms/*` request goes through `server/handlers/cms/index.ts`, which runs a CSRF origin check and dispatches to per-resource handler groups.
-- **Auth:** session cookie (`SESSION_COOKIE_NAME`) → `findUserBySessionHash` → `requireCapability(req, db, 'site.read')`. Every state-changing handler starts with one of these guards.
+- **External CLI access:** [Service accounts](features/service-accounts.md) authenticate operational CMS and AI HTTP routes with an expiring capability grant. When adding a route, include its method, path, capability requirements and request schemas in `server/serviceAccounts/catalog/` so external agents can discover and use it. Installed plugins register their route documentation during activation. A membership guide on `cli-context` combines authorized operations with live member settings. `GET canvas/pages` reads several draft pages by ID or slug and returns an editable document with per-page revisions. Canvas inspections use the branch review renderer. Canvas edit batches use the site-document transaction and its permission and revision checks.
+- **Admin auth:** session cookie (`SESSION_COOKIE_NAME`) → `findUserBySessionHash` → `requireCapability(req, db, 'site.read')`. Every state-changing handler starts with one of these guards.
 - **DB:** one `DbClient` interface (`server/db/client.ts`) — tagged-template callable returning `{ rows, rowCount }`. Two adapters: `postgres.ts` (via `Bun.sql`) and `sqlite.ts` (via `bun:sqlite`). Selected by `DATABASE_URL`.
 - **Repositories** (`server/repositories/`) hold all SQL. Handlers never write SQL directly.
+- **Mail** (`server/mail/`) is the only code that sends email: connectors (Resend, Postmark, Mailgun, Brevo, Amazon SES, SMTP), one default sender, templates, and a queue with retries (`queueTemplateMail`) that every email goes through except the admin's own tests (`sendSiteMail`). A development server with nothing set up captures mail instead of sending it. See [`features/email.md`](features/email.md).
+- **OAuth** (`server/oauth/`) is the protocol shared by every authorization server this process runs: issuer origin, PKCE, redirect URI rules, opaque tokens, code exchange, refresh rotation with reuse detection, proof of possession (DPoP), and the token endpoint. It names no table; a realm supplies its rows through a `GrantStore`. MCP connectors (`server/ai/mcp/oauth/`) and member app sign-in (`server/members/apps/`) are the two realms. See [`docs/features/mcp-connectors.md`](features/mcp-connectors.md).
+- **Members** (`server/members/`) is everything about people who sign in on the published site: accounts, sessions, emailed links and the `/_instatic/members/*` endpoints. It shares no code with admin auth beyond hashing, origin checks and the rate limiter. See [`features/members.md`](features/members.md).
+- **Registry** (`server/registry/`) is the only code that talks to the npm registry, npm's downloads API and OSV: a TTL-cached client behind `handlers/cms/registry.ts` (browse) and `publish/runtime/dependencyResolver.ts` (install). `NPM_REGISTRY_URL` selects the registry for both. See [`features/dependencies.md`](features/dependencies.md).
 - **Write policy** (`server/writePolicy/`) — pure per-capability diff validators (`validateSiteWriteDiff`, `validatePageWriteDiff`) shared by BOTH write transports: the HTTP save handler (`server/handlers/cms/siteDocument.ts`) and the collab relay's CRDT update guard (`server/collab/updateGuard.ts`). No DB, no HTTP — plain data in, verdict out.
-- **Plugins:** `server/plugins/runtime.ts` activates installed plugins at boot. Server entrypoints run in per-plugin Bun workers that host QuickJS-WASM (`server/plugins/pluginWorker.ts`, `server/plugins/host/workerPool.ts`, `server/plugins/quickjs/vm.ts`); module packs use `server/plugins/modulePackVm.ts` for server-side evaluation.
+- **Private PostgreSQL recovery:** The compiled executable's `--prepare-postgres-copy` command consumes a bounded JSON request on stdin. The native installer supplies the isolated destination URL, site ID, fresh reservation, exact version and session revocation intent. `server/manager/preparePostgresCopy.ts` checks the uninitialized copy before migration and confirms an active owner before marking it ready. The command exits before HTTP, plugins or background delivery start. Normal boot never takes this path.
+- **Plugins:** `server/plugins/runtime.ts` activates installed plugins at boot. Server entrypoints run in per-plugin Bun workers that host QuickJS-WASM (`server/plugins/pluginWorker.ts`, `server/plugins/host/workerPool.ts`, `server/plugins/quickjs/vm.ts`); module packs run in `src/core/plugins/quickjs/modulePackVm.ts`, which the browser editor shares.
 - **Published pages and content rows** are served by `tryServePublicRoute`, which delegates resolution + render to `server/publish/publicRouter.ts`. A warm Layer B cache entry is served before any DB work; on a miss the live render reads the published `SiteDocument` from `site_snapshots` (stored once per publish, referenced by `data_row_versions.site_snapshot_id`, memoised per publish version). Uploads + admin SPA assets are served from disk by `tryServeUpload` and `tryServeStaticAsset`.
 
 ---
@@ -25,7 +31,9 @@ The server is a single `Bun.serve` process that boots the DB, runs migrations, a
 ```text
 server/index.ts
     │
-    ├─→ readServerConfig()                   ← env vars: PORT, DATABASE_URL, UPLOADS_DIR, STATIC_DIR, PUBLIC_ORIGIN, TRUSTED_PROXY_CIDRS
+    ├─→ readServerConfig()                   ← env vars: PORT, DATABASE_URL, UPLOADS_DIR, STATIC_DIR, PUBLIC_ORIGIN, TRUSTED_PROXY_CIDRS, NPM_REGISTRY_URL, INSTATIC_MANAGER_TOKEN, INSTATIC_MANAGER_DIR
+    ├─→ applyPendingRestore(...)             ← server/manager/pending.ts: a restore staged through the Manager API takes effect here, before the DB opens
+    ├─→ configureNpmRegistryUrl(...)         ← server/registry/config.ts: one registry for browsing, resolving and bun install
     │
     ├─→ createDbClient(DATABASE_URL)         ← server/db/index.ts
     │     │
@@ -41,20 +49,25 @@ server/index.ts
     │
     ├─→ createCollabRelay(db)                ← server/collab/relay.ts: live Y docs,
     │                                           debounced persistence, reset protocol
-    ├─→ createCollabSocketLayer(relay)       ← server/collab/socket.ts: multiplexed
-    │                                           y-protocols wire + awareness
-    ├─→ Bun.serve({ fetch: req => handleServerRequest(req, runtime),
-    │               websocket: collabSocket.handlers })
-    │     (the co-editing socket `/admin/api/cms/site-socket` upgrades at this
-    │      boundary — see server/collab/socket.ts; everything else goes
-    │      through the router)
-    │
-    └─→ collabSocket.setPublisher(server)    ← wire the collab fan-out to Bun pub/sub
+    ├─→ createCollabSocketLayer(relay, db)   ← server/collab/socket.ts: multiplexed
+    │                                           authorized y-protocols wire + awareness
+    └─→ Bun.serve({ fetch: req => handleServerRequest(req, runtime),
+                    websocket: collabSocket.handlers })
+          (the co-editing socket `/admin/api/cms/site-socket` upgrades at this
+           boundary — see server/collab/socket.ts; everything else goes
+           through the router)
 ```
 
 Boot is sequential and fail-fast. If migrations fail, the process exits. If a plugin's `activate` throws, the host logs `[plugin:<id>]` and continues — one bad plugin doesn't bring the server down.
 
 ---
+
+The HTTP server accepts request bodies up to 1 GiB, matching Site Import's
+archive input limit. CMS archive imports stream media entries to disk; their
+manifest has a separate 256 MiB limit. JSON bodies retain a 128 MiB default
+limit in `readValidatedBody`, enforced while streaming even without a
+`Content-Length` header; endpoints can set a smaller limit. Oversized JSON
+requests receive HTTP 413.
 
 ## Routing
 
@@ -81,11 +94,13 @@ const routes: readonly RouteHandler[] = [
   tryServeHealth,                  // /health
   tryServeAi,                      // /admin/api/ai/*         → server/ai/handlers/
   tryServeCmsApi,                  // /admin/api/cms/*        → handlers/cms/index.ts
-  tryServeLoopRuntimeAsset,        // /_instatic/loop-runtime.js (fixed CMS asset)
+  tryServeBranchPreviewLink,       // /_instatic/preview/<token> | /exit → publish/publicRoutes.ts
+                                   //   sets / clears the branch preview cookie
+  tryServeLoopRuntimeAsset,        // /_instatic/assets/loop-runtime.js?v=<contentHash> (fixed CMS asset)
   tryServeLoop,                    // /_instatic/loop/*       → handlers/cms/loop.ts
-  tryServeHoleRuntimeAsset,        // /_instatic/hole-runtime.js (fixed CMS asset)
+  tryServeHoleRuntimeAsset,        // /_instatic/hole-runtime.js?v=<contentHash> (fixed CMS asset)
   tryServeHole,                    // /_instatic/hole/*       → handlers/cms/hole.ts
-  tryServeModuleJsAsset,           // /_instatic/module-js/*  → handlers/cms/moduleJs.ts
+  tryServeModuleJsAsset,           // /_instatic/module-js/<id>.js?v=<contentHash>  → handlers/cms/moduleJs.ts
   tryServePublicForm,              // /_instatic/form/*       → forms/handler.ts
   tryServeRuntimeAsset,            // /_instatic/assets/*     → published runtime assets
   tryServeRuntimePackageNamespace, // /_instatic/runtime/cache/<hash>/<...> → bun install workspace
@@ -95,9 +110,11 @@ const routes: readonly RouteHandler[] = [
   tryServeUpload,                  // /uploads/* → uploadsDir (with nosniff hardening)
   tryServeAdminApp,                // /admin/* → dist/index.html (SPA fallback)
   tryServePublicRoute,             // /<slug> OR /<route-base>/<row-slug>
-                                   //   → server/publish/publicRouter.ts
-                                   //   resolves to page snapshot OR data row + template,
-                                   //   live-renders, runs publish.html pipeline
+                                   //   → server/publish/publicRoutes.ts: a live preview
+                                   //   cookie renders the branch draft (branchPreview.ts),
+                                   //   otherwise publicRouter.ts resolves to page snapshot
+                                   //   OR data row + template, live-renders, runs the
+                                   //   publish.html pipeline
   trySetupRedirect,                // first-run redirect → /admin/setup
   tryServeNotFoundPage,            // fall-through GET → site's 404 page (notFound
                                    //   template; baked 404.html artefact, else live
@@ -122,12 +139,18 @@ Several handlers own an entire prefix and 404 internally rather than falling thr
 
 This prevents an unknown path under a known namespace from accidentally matching a later handler.
 
+### Private site over SSH
+
+On native installations with `INSTATIC_SITE_TUNNEL=1`, a configured Unix socket and no public origin, the CMS listens on an additional `<socket>.site` Unix socket. Desktop reaches it through a paired device. The two listeners share the database, uploads and collaboration relay. Normal site actions have real effects, including external delivery. No new TCP port opens on the server.
+
+The private listener accepts a loopback Host with a port and checks any Origin against that exact address. It discards proxy IP headers, marks its requests with `stampPrivateSite` so emailed links can use that loopback address (`mailLinkOrigin`), and excludes Manager, shutdown and initial setup except the setup status read. Configuring a public origin and restarting the CMS removes this listener.
+
 ### Cross-cutting middleware
 
 `Bun.serve.fetch` in `server/index.ts` wraps every request with:
 
 1. **CORS preflight** — `OPTIONS` returns 204 immediately with `corsHeaders(origin)`. ACAO is only set when the request's `Origin` is in `DEV_ORIGIN_ALLOWLIST` (production is same-origin behind Caddy, so no ACAO is needed).
-2. **Socket IP stamping** — `stampSocketIp(req, ...)` writes the actual socket peer address onto the request so downstream `clientIp(req)` can ignore spoofed forwarding headers on direct requests. `X-Forwarded-For` is used only when the socket peer matches `TRUSTED_PROXY_CIDRS`; the chain is walked from right to left and the nearest untrusted IP becomes the client IP.
+2. **Socket IP stamping** — On TCP, `stampSocketIp(req, ...)` writes the actual peer address onto the request. When that peer matches `TRUSTED_PROXY_CIDRS`, `clientIp(req)` walks `X-Forwarded-For` from right to left to find the nearest untrusted IP. On a Unix listener, `stampUnixSocketIp` discards forwarding chains and only accepts a single address when [Unix proxy trust](deployment/README.md#runtime-contract) is explicitly enabled.
 3. **Top-level error catch** — any error that escapes `handleServerRequest` is logged with `console.error('[server] Unhandled request error:', err)` and responded to with a generic `500 Internal server error`. The raw error message is **never** echoed to the client (it can leak SQL fragments, absolute paths, etc.).
 
 `idleTimeout: 0` is set explicitly: the agent endpoint streams NDJSON over Claude's thinking gaps, which can easily exceed Bun's 10s default.
@@ -140,7 +163,9 @@ This prevents an unknown path under a known namespace from accidentally matching
 
 1. **CSRF defense in depth.** State-changing methods (`POST/PUT/PATCH/DELETE`) must come from an `Origin` matching a configured public origin (`PUBLIC_ORIGIN`, auto-detected from `RENDER_EXTERNAL_URL` / `RAILWAY_PUBLIC_DOMAIN`), or a dev allowlist entry. With nothing configured the check falls back to the inbound `Host` header. Forwarded headers (`X-Forwarded-Host` / `X-Forwarded-Proto`) are never consulted, so `TRUSTED_PROXY_CIDRS` has no bearing on CSRF. `SameSite=Lax` already covers most CSRF; this catches the same-site-different-subdomain edge.
 
-2. **Group dispatch.** The handler walks an ordered chain of route-group handlers, each owning a resource:
+2. **Branch scope.** `resolveBranchScope(req, db)` (`server/branches/scope.ts`) turns the `X-Instatic-Branch` header into a `BranchScope` — `MAIN_SCOPE` when absent, `400` for a malformed id, `404 { code: 'branch_not_found' }` for an unknown one. Content handlers receive it and pass it to every repository call; see [`features/branches.md`](features/branches.md).
+
+3. **Group dispatch.** The handler walks an ordered chain of route-group handlers, each owning a resource:
 
 ```ts
 const response =
@@ -151,21 +176,23 @@ const response =
   ?? (await handleUsersRoutes(req, db))
   ?? (await handleRolesRoutes(req, db))
   ?? (await handleAuditRoutes(req, db))
-  ?? (await handleSiteRoutes(req, db))
-  ?? (await handlePagesRoutes(req, db))
-  ?? (await handleComponentsRoutes(req, db))
-  ?? (await handleRuntimeRoutes(req, db))
+  ?? (await handleBranchesRoutes(req, db, scope, options))
+  ?? (await handleSiteRoutes(req, db, scope))
+  ?? (await handlePagesRoutes(req, db, scope))
+  ?? (await handleComponentsRoutes(req, db, scope))
+  ?? (await handleRuntimeRoutes(req, db, scope))
+  ?? (await handleRegistryRoutes(req, db))              // npm registry proxy, site.read
   ?? (await handleMediaFolderRoutes(req, db))           // before /media/:id
   ?? (await handleMediaStorageAdminRoutes(req, db, …))  // before /media/:id
   ?? (await handleMediaRoutes(req, db, …))
   ?? (await handlePluginsRoutes(req, db, …))
-  ?? (await handleDataRoutes(req, db))
+  ?? (await handleDataRoutes(req, db, scope, options))
   ?? (await handleDashboardRoutes(req, db))
   ?? (await handleFontsRoutes(req, db, …))
-  ?? (await handlePublishRoutes(req, db))
-  ?? (await handleExportRoute(req, db, options))
-  ?? (await handleImportPreviewRoute(req, db))          // before /import (longer path)
-  ?? (await handleImportRoute(req, db, options))
+  ?? (await handlePublishRoutes(req, db, scope))         // 409 off main
+  ?? (await handleExportRoute(req, db, scope, options))
+  ?? (await handleImportPreviewRoute(req, db, scope))   // before /import (longer path)
+  ?? (await handleImportRoute(req, db, scope, options))
 ```
 
 Each group module owns its URL matching and returns `Response | null`. The first non-null wins. Order matters — handler order comments in `index.ts` document the load-bearing precedence (e.g. media folder/storage routes must run before `/media/:id` because that pattern would otherwise eat them).
@@ -271,6 +298,8 @@ Conventions:
 
 `readValidatedBody` is the canonical body parser: it parses JSON and validates the shape against a TypeBox schema in one step, so handlers receive a fully typed value or return `badRequest` immediately.
 
+**A reply never overtakes an upload.** `server/index.ts` passes every reply through `settleUnreadUpload(req, db)` (`server/unreadUpload.ts`), which reads whatever is left of the request body and drops it (`discardRequestBody`) before the reply goes out. A reply sent while the browser is still uploading never reaches it over HTTP/3 behind a reverse proxy (the request stays open with no response), which is every refusal decided before the body was read: not signed in, step-up required, missing capability, too large. HTTP/1.1 and HTTP/2 deliver the early reply, so the fault only shows on installs served over HTTP/3. Handlers need do nothing, with one rule: a handler that takes `req.body.getReader()` itself and stops early releases the lock (`reader.releaseLock()`, or `ZipBodyReader.release()`) instead of cancelling the stream, so the rest can be read. Nothing is buffered. A caller with a live session has the upload read to its end (bounded by `maxRequestBodySize`); anyone else's is read up to `ANONYMOUS_UNREAD_UPLOAD_LIMIT` (64 MiB) and then cancelled, so an anonymous request cannot make the server read a gigabyte. Either way the wait ends when no data arrives for 30 seconds.
+
 ### Binary helpers (`server/binary.ts`)
 
 `server/binary.ts` provides two helpers for safely handing `Uint8Array` bytes to `Response` bodies and worker `postMessage` transfers:
@@ -296,9 +325,10 @@ Use `binaryResponse` whenever a route handler returns binary content (runtime as
 | `sessions.ts`     | Session lookup, MFA gate, step-up timer                                    |
 | `authz.ts`        | `requireAuthenticatedUser`, `requireCapability`, `requireAnyCapability`    |
 | `capabilities.ts` | `CoreCapability` enum and per-capability membership rules                  |
+| `dataAccess.ts`   | Table-family and row-ownership rules for data rows (`canReadTable`, `canSeeTableSchema`, `loadReadableTable`, `canReadDataRow`, `resolveRowAccess`, `rowVisibilityFor`), shared by the HTTP data handlers, bundle export and import, the AI read tools, and the MCP relay. A floor capability such as `content.create`, `data.export` or `data.rows.move` never says which table family a caller may open; every path that loads a table or row decides that here. Gated by `data-table-family-boundary.test.ts` |
 | `lockout.ts`      | Failed-login lockout policy                                                |
 | `mfa.ts`          | TOTP enrollment, verification                                              |
-| `rateLimit.ts`    | Token-bucket rate limiters                                                 |
+| `rateLimit.ts`    | Sliding-window rate limiters (sign-in, MFA, members)                       |
 | `security.ts`     | `isStateChangingMethod`, `originAllowed`, `configurePublicOrigins`, `DEV_ORIGIN_ALLOWLIST`, IP stamp |
 | `deviceLabel.ts`  | Device-fingerprint label for the sessions panel                            |
 
@@ -372,6 +402,7 @@ All SQL lives in `server/repositories/`. Each file owns one resource:
 | `data/`                    | `data_tables` + `data_rows` (the universal store) |
 | `fonts.ts`                 | Font assets                                       |
 | `loginAttempts.ts`         | Failed-login records for lockout                  |
+| `passwordResets.ts`        | Admin password reset tokens                       |
 | `media.ts`                 | Media assets                                      |
 | `mediaFolders.ts`          | Folder tree for media                             |
 | `mediaMigration.ts`        | Migration of media between storage adapters      |
@@ -417,6 +448,7 @@ export interface DbClient {
   ): Promise<DbResult<Row>>
   unsafe<Row>(sql: string, params?: unknown[]): Promise<DbResult<Row>>
   transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T>
+  withDedicatedConnection<T>(fn: (connection: DbClient) => Promise<T>): Promise<T>
   readonly dialect: Dialect
 }
 
@@ -445,11 +477,12 @@ Same code, both engines.
 ### The two adapters
 
 - **`server/db/postgres.ts`** wraps `Bun.sql` (native Bun Postgres client). `rowCount` is read from `result.count` (Bun's CommandComplete affected-row count) rather than `result.length`, which is always 0 for non-RETURNING writes.
-- **`server/db/sqlite.ts`** wraps `bun:sqlite`, with four custom behaviors:
+- **`server/db/sqlite.ts`** wraps `bun:sqlite`, with five custom behaviors:
   1. `toBindable(value)` converts JS values (objects, dates, booleans, `Uint8Array`) to SQLite-bindable types.
   2. On read, any column ending in `_json` whose value is a non-empty string is auto-`JSON.parse`d.
-  3. On boot, PRAGMAs are set: `journal_mode = WAL`, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 5000`.
-  4. Transaction serialization: concurrent `db.transaction()` calls are queued via a promise chain so `BEGIN` is never issued while another transaction is open on the single shared connection. This prevents "cannot start a transaction within a transaction" errors when transaction callbacks `await` async work.
+  3. On read, any column ending in `_at` holding SQLite's `YYYY-MM-DD HH:MM:SS` stamp is rewritten to ISO 8601 UTC. Repositories bind `nowIso()` rather than stamping with `current_timestamp`, so only three legacy DDL defaults can still write that shape; V8 would otherwise parse it as local time.
+  4. On boot, PRAGMAs are set: `journal_mode = WAL`, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 5000`.
+  5. Transaction serialization: concurrent `db.transaction()` calls are queued via a promise chain so `BEGIN` is never issued while another transaction is open on the single shared connection. This prevents "cannot start a transaction within a transaction" errors when transaction callbacks `await` async work.
 
 Both adapters return the same `DbResult<Row>` shape, so callers never branch on dialect.
 
@@ -471,11 +504,20 @@ await withSchedulerLeaderLock(db, LOCK_KEY, '[my-scheduler]', async () => {
 })
 ```
 
-`withSchedulerLeaderLock` issues `pg_try_advisory_lock(lockKey)` — returning the lock immediately or not at all. If this instance wins, it runs `fn` and releases the lock in a `finally` block. If another instance holds the lock, it returns `undefined` and the body is skipped.
+`withSchedulerLeaderLock` issues `pg_try_advisory_lock(lockKey)`, which takes the lock immediately or not at all. If this instance wins, it runs `fn` and releases the lock in a `finally` block. If another instance holds the lock, it returns `undefined` and the body is skipped.
 
-Each tick loop passes its own distinct `lockKey` so the plugin scheduler and the publish scheduler don't contend with each other. On SQLite (single-instance by definition) the module catches the "no such function" error and returns a no-op sentinel — the body always runs.
+**The lock runs on its own connection.** A session advisory lock belongs to the connection that took it, and only that connection can release it. Both statements therefore go through `db.withDedicatedConnection(...)`, which opens one connection outside the pool for the tick and closes it afterwards. Never issue `pg_try_advisory_lock` / `pg_advisory_unlock` on the pooled client: the unlock can reach another connection, return `false`, and leave the lock held until the server restarts. The body's own queries still use the pool, and no transaction is open around it.
 
-The lock is **released between ticks**, so a crashed leader hands off naturally at the next interval. Tested by `server/db/__tests__/advisoryLock.test.ts` (unit, with a fake DbClient) and `server/__tests__/schedulers-advisory-lock.test.ts` (integration, against a real SQLite client).
+Each running tick costs one extra Postgres connection per scheduler, so leave room for two per instance in `max_connections`.
+
+Failures are visible:
+
+- **Postgres cannot be asked for the lock:** the call rejects, the body does not run, and the tick loop logs `tick failed`. An error never makes an instance the leader.
+- **The unlock throws or returns `false`** (the connection was lost mid-tick): logged with the caller's prefix. Closing the connection ends the session, so the lock is freed either way.
+
+Each tick loop passes its own distinct `lockKey` so the plugin scheduler and the publish scheduler don't contend with each other. On SQLite (`db.dialect === 'sqlite'`, single-instance by definition) there is no lock and the body always runs.
+
+The lock is **released between ticks**, so a crashed leader hands off naturally at the next interval. Tested by `server/db/__tests__/advisoryLock.test.ts` (unit, with a fake DbClient), `src/__tests__/server/schedulerLeaderLockPostgres.test.ts` (two pools on a real Postgres, when `INSTATIC_TEST_POSTGRES_URL` is set) and `server/__tests__/schedulers-advisory-lock.test.ts` (integration, against a real SQLite client).
 
 ---
 
@@ -485,7 +527,7 @@ Three-layer model: **static-by-default, dynamic-by-auto-detection**.
 
 - **Layer A — static-to-disk.** **Every** page is baked at publish time. A fully-static page (no dynamic modules, no request-dependent bindings/loop sources, no VC refs to dynamic VCs) bakes a complete document; a page with dynamic nodes bakes its static **shell** with `<instatic-hole>` placeholders (the dynamic nodes are Layer C holes). HTML is written to `uploads/published/current/<route>.html`, and the CSS bundles (`/_instatic/css/…`) and runtime JS (`/_instatic/assets/…`) are baked into the same slot. The visitor router reads all of these directly off disk (`readArtefact` / `readStaticAsset`) — **a published page never touches the DB for HTML, CSS, or JS.** TTFB ≤ 1.5 ms.
 - **Layer B — in-memory LRU.** Requests with real loop-pagination query params (`loop_<nodeId>_page`) bypass the disk fast-path and render live, memoised by `(urlPath, canonicalQuery)`. Junk params collapse to the empty canonical query and still hit Layer A. Single-flight. Every publish bumps `publishVersion` so the entire cache evicts lazily. The version is captured at render start — if a publish lands before the factory resolves, the result is returned to the caller but not stored; the next request re-renders against the fresh snapshot.
-- **Layer C — server islands ("holes").** When `findDynamicNodeIds(...)` classifies a node as dynamic (module flagged `dynamic: true`, or its bindings/loop source declare `requestDependent: true` / `perVisitor: true`, or it's a VC ref to a dynamic VC), the publisher emits a `<instatic-hole>` placeholder with an optional `staticPlaceholder(props)` skeleton. A ~1.1 KB `IntersectionObserver` runtime fetches `/_instatic/hole/<nodeId>?v=<publishVersion>&u=<page-url>` lazily as the placeholder enters the viewport, forwarding the originating page path/query into the fragment render. **The hole fragment is the only request that reads the DB for an otherwise-static page.** Shared hole responses are cached via Layer B's LRU; per-visitor holes bypass it with `Cache-Control: no-store`.
+- **Layer C — server islands ("holes").** When `findDynamicNodeIds(...)` classifies a node as dynamic (module flagged `dynamic: true`, or its bindings/loop source declare `requestDependent: true` / `perVisitor: true`, or it's a VC ref to a dynamic VC), the publisher emits a `<instatic-hole>` placeholder with an optional `staticPlaceholder(props)` skeleton. A ~1.1 KB `IntersectionObserver` runtime fetches `/_instatic/hole/<nodeId>?v=<snapshotHash>&u=<page-url>` lazily as the placeholder enters the viewport, forwarding the originating page path/query into the fragment render. **The hole fragment is the only request that reads the DB for an otherwise-static page.** Shared hole responses are cached via Layer B's LRU; per-visitor holes bypass it with `Cache-Control: no-store`.
 
 Authors don't toggle anything. `src/core/publisher/dynamicDetection.ts:findDynamicNodeIds` is backed by the single walker that powers Layer A's shell-vs-complete bake and Layer C's placeholder emission. The rules live in exactly one file.
 
@@ -531,15 +573,19 @@ Server-side publishing helpers live in `server/publish/`:
 | `publicRouter.ts`                 | Visitor URL → resolution → Response. Composes Layer A disk-read + Layer B cache. Single entry for every visitor HTML request. |
 | `staticArtefact.ts`               | Layer A. Two-slot symlink swap (`current → slot-{a,b}`), atomic per-file `tmp + rename`, slot-aware read/write/purge. |
 | `renderCache.ts`                  | Layer B. Bounded LRU keyed by `(urlPath, canonicalQuery)`, entries versioned. Single-flight on cache miss. `bumpPublishVersion()` invalidates lazily; version captured at render start so mid-flight publishes discard without caching stale HTML. |
-| `holeRuntime.ts`                  | Layer C client-side runtime (~1.1 KB). Exports `runInstaticHoleRuntime` (TS source) and `HOLE_RUNTIME_JS` (IIFE-serialized for browser delivery). |
+| `holeRuntime.ts`                  | Layer C client-side runtime (~1.1 KB). Exports `runInstaticHoleRuntime` (TS source), `HOLE_RUNTIME_JS` (IIFE-serialized for browser delivery) and `HOLE_RUNTIME_VERSION` (its content hash, the `?v=` on the runtime's script tag). |
+| `loopRuntime.ts`                  | Infinite-loop client runtime. Exports `LOOP_RUNTIME_JS` and `LOOP_RUNTIME_VERSION` (its content hash, the `?v=` on the runtime's script tag). |
+| `assetVersion.ts`                 | `assetContentVersion(body)` (the `?v=` content hash) and `serveVersionedScript`, the response rule shared by `/_instatic/module-js/<id>.js`, `/_instatic/hole-runtime.js` and `/_instatic/assets/loop-runtime.js`: `public, max-age=3600` only when `?v=` names the body served, `no-cache` otherwise, with `ETag: "<contentHash>"` on both and `304 Not Modified` when `If-None-Match` names it. `uploadedAssetCacheControl` applies the same rule to a plugin's own frontend files under `/uploads/plugins/`, checking `?v=` against the file on disk. |
 | `publishSite.ts`                  | Full-site publish orchestrator (`publishDraftSite`): phase-1 builds, the short `persistSitePublish` transaction, Layer A bake + slot swap, Layer B bump. |
-| `publishRow.ts`                   | Per-row publish orchestrator (`publishDataRow`) + `removeDataRowArtefact`: persist via the data repository, in-place artefact update, Layer B bump. |
+| `publishRow.ts`                   | Per-row publish orchestrator (`publishDataRow`) + `retractDataRowArtefacts`: page rows use the site pipeline with published shared resources and just the selected draft; other rows use an in-place artefact update and Layer B bump. Both also drop the baked pages that loop over the row's table. |
+| `loopArtefacts.ts`                | `removeArtefactsLoopingOverTable`: removes from the active slot every baked route whose render tree loops over a table, so listings follow row changes without a site publish. |
 | `publicRenderer.ts`               | `renderPublishedSnapshot`, `renderPublishedDataRowTemplate` — snapshot-aware wrappers around `publishPage`. |
 | `publishedHtmlPipeline.ts`        | Plugin frontend-asset injection + `publish.html` filter chain. Runs at publish time for every baked page (complete doc or hole shell); also runs in the Layer B factory for query-string / live renders (cached). |
 | `siteCssBundle.ts`                | Per-site reset / framework / style CSS bundles (hashed filenames).  |
 | `republish.ts`                    | Bulk re-publish (after a settings change touches all pages).        |
 | `publishScheduler.ts`             | Scheduled publish jobs.                                             |
 | `frontendInjections.ts`           | Plugin-contributed frontend scripts injected into published HTML.   |
+| `canvasStylesheets.ts`            | The stylesheet share of that plan, as CSS text for the editor canvas. |
 | `mediaPresentation.ts`            | `<picture>` / `<img srcset>` materialization at publish time.       |
 | `mediaPrefetch.ts`, `loopPrefetch.ts` | Pre-warm caches needed by published pages.                      |
 | `runtime/packageServer.ts`        | Serve per-site `bun install` workspace under `/_instatic/runtime/cache/`. |
@@ -564,7 +610,7 @@ Plugins ship as zip packages with a `plugin.json` manifest. The host:
 
 The sandbox has **no host access** — no Node, no Bun, no file system, no env vars, no network unless `network.outbound` permission + `networkAllowedHosts` allowlist is granted.
 
-Sandbox invariants are gated by `src/__tests__/architecture/plugin-sandbox-invariants.test.ts`. Module-pack VMs (server-side evaluation of plugin canvas modules) run in `modulePackVm.ts`; the browser editor loads the same module bundle as ESM.
+Sandbox invariants are gated by `src/__tests__/architecture/plugin-sandbox-invariants.test.ts`. Module packs (plugin canvas modules) run in `src/core/plugins/quickjs/modulePackVm.ts`, both here and in the browser editor.
 
 See [docs/features/plugin-system.md](features/plugin-system.md) for the full feature doc.
 
@@ -624,6 +670,7 @@ Three static handlers, in order:
 - **Domain errors** are typed `Error` subclasses with a `path` (or similar) field — e.g. `SiteValidationError`, `VisualComponentNameError`. Add a typed class when callers need to distinguish causes.
 - **Generic `throw new Error(...)`** is fine for "this should never happen" invariants.
 - **Never echo raw error messages to the client.** The top-level catch in `server/index.ts` returns a generic 500. Handlers return `{ error: <safe message> }`.
+- **When a failure is the author's to fix, catch it before the generic 500.** That catch is deliberately silent, so a failure a person could act on has to be intercepted first. `RuntimeScriptBuildError` (`server/publish/runtime/buildError.ts`) is the worked example: a script importing an undeclared package used to surface as a bare "Internal server error" while the package name and file sat in the server log. It carries the structured `SiteRuntimeDiagnostic[]`, formats them with `path:line:column`, and the publish handler answers `422` with that message. Everything else still falls through to the 500.
 - **`catch (err)` → client error string:** use `getErrorMessage(err, 'fallback message')` from `src/core/utils/errorMessage.ts`. The hand-rolled `err instanceof Error ? err.message : 'fallback'` pattern is forbidden because it surfaces a blank string for `new Error('')` — `getErrorMessage` falls back when the message is empty or whitespace-only.
 
 See [docs/reference/typebox-patterns.md](reference/typebox-patterns.md) for boundary validation patterns.

@@ -10,20 +10,29 @@
 
 import { Type, type Static } from '@core/utils/typeboxHelpers'
 import { describeAgentDocuments } from '@core/ai'
-import '@core/loops/sources'
-import { buildDataMeta } from '@core/data/fields'
-import type { DataMetaField } from '@core/data/schemas'
-import { loopSourceRegistry } from '@core/loops/registry'
-import type { LoopSourceField } from '@core/loops/types'
+import { describeLoopSources } from '../../../canvas/loopCatalog'
 import type { AiTool } from '../types'
 import type { SiteAgentSnapshot } from './snapshot'
 import { listDataTablesWithCounts } from '../../../repositories/data'
+import { canSeeTableSchema } from '../../../auth/dataAccess'
+import type { BranchScope } from '../../../branches/scope'
+import type { CoreCapability } from '@core/capabilities'
+import type { DbClient } from '../../../db/client'
 import {
   describeAgentModules,
   describeAgentTokens,
   filterTokenFamily,
   type TokenFamily,
 } from './render'
+
+/**
+ * The tables this caller may see the schema of: the same rule the HTTP table
+ * list and the canvas catalog apply, so a site tool shows no table they hide.
+ */
+async function visibleTables(ctx: { db: DbClient; branch: BranchScope; userId: string; capabilities: readonly CoreCapability[] }) {
+  const tables = await listDataTablesWithCounts(ctx.db, ctx.branch)
+  return tables.filter((table) => canSeeTableSchema({ id: ctx.userId, capabilities: ctx.capabilities }, table))
+}
 
 function asSnap(snapshot: unknown): SiteAgentSnapshot {
   return snapshot as SiteAgentSnapshot
@@ -124,8 +133,7 @@ const listPostTypesTool: AiTool = {
     'List the routable post types a `postTypes` template can target. Each entry has { slug, label, routeBase, kind }; pass the `slug` values to site_set_page_template\'s `target.tableSlugs`. System tables, pages, components, layouts, and reusable data tables are excluded.',
   inputSchema: ListPostTypesInput,
   handler: async (_input, ctx) => {
-    const tables = await listDataTablesWithCounts(ctx.db)
-    const postTypes = tables
+    const postTypes = (await visibleTables(ctx))
       .filter((t) => t.kind === 'postType' && t.routeBase.trim() !== '')
       .map((t) => ({
         slug: t.slug,
@@ -143,59 +151,6 @@ const listPostTypesTool: AiTool = {
 
 const ListLoopSourcesInput = Type.Object({})
 
-type AgentBindingFormat = NonNullable<LoopSourceField['format']>
-
-interface AgentBindingField {
-  id: string
-  label: string
-  token: string
-  format?: AgentBindingFormat
-  type?: DataMetaField['type']
-}
-
-function currentEntryToken(fieldId: string): string {
-  return `{currentEntry.${fieldId}}`
-}
-
-function loopFieldToAgentField(field: LoopSourceField): AgentBindingField {
-  return {
-    id: field.id,
-    label: field.label,
-    token: currentEntryToken(field.id),
-    ...(field.format ? { format: field.format } : {}),
-  }
-}
-
-function dataMetaFieldFormat(field: DataMetaField): AgentBindingFormat | undefined {
-  switch (field.type) {
-    case 'richText':
-      return 'html'
-    case 'url':
-      return 'url'
-    case 'media':
-      return 'media'
-    default:
-      return undefined
-  }
-}
-
-function dataMetaFieldToAgentField(field: DataMetaField): AgentBindingField {
-  const format = dataMetaFieldFormat(field)
-  return {
-    id: field.id,
-    label: field.label,
-    type: field.type,
-    token: currentEntryToken(field.id),
-    ...(format ? { format } : {}),
-  }
-}
-
-function mergeBindingFields(fields: AgentBindingField[]): AgentBindingField[] {
-  const byId = new Map<string, AgentBindingField>()
-  for (const field of fields) byId.set(field.id, field)
-  return Array.from(byId.values())
-}
-
 const listLoopSourcesTool: AiTool = {
   name: 'site_list_loop_sources',
   scope: 'site',
@@ -204,46 +159,7 @@ const listLoopSourcesTool: AiTool = {
   description:
     'List loop source ids and the valid dynamic data tokens for loop children. Use before creating a <instatic-loop>. For posts/custom tables use sourceId "data.rows" and pass the chosen table id as data-table-id; inside the loop use returned tokens like {currentEntry.title}, never {{post.title}}.',
   inputSchema: ListLoopSourcesInput,
-  handler: async (_input, ctx) => {
-    const sources = loopSourceRegistry.list().map((source) => ({
-      id: source.id,
-      label: source.label,
-      description: source.description,
-      requestDependent: source.requestDependent === true,
-      perVisitor: source.perVisitor === true,
-      fields: source.fields.map(loopFieldToAgentField),
-      filterSchema: source.filterSchema,
-      orderByOptions: source.orderByOptions,
-    }))
-    const tables = await listDataTablesWithCounts(ctx.db)
-    const dataMeta = buildDataMeta(tables)
-    const dataRowsSource = loopSourceRegistry.get('data.rows')
-    const dataRowsFields = dataRowsSource?.fields.map(loopFieldToAgentField) ?? []
-    return {
-      usage: {
-        loopElement: '<instatic-loop data-source-id="data.rows" data-table-id="<table id>" data-order-by="publishedAt" data-direction="desc" data-limit="3">...</instatic-loop>',
-        tokenSyntax: '{currentEntry.field}',
-        invalidTokenSyntax: '{{post.field}}',
-      },
-      sources,
-      dataTables: dataMeta.tables.map((table) => ({
-        id: table.id,
-        slug: table.slug,
-        name: table.name,
-        kind: table.kind,
-        singularLabel: table.singularLabel,
-        pluralLabel: table.pluralLabel,
-        primaryFieldId: table.primaryFieldId,
-        routable: table.routable,
-        versioned: table.versioned,
-        rowCount: tables.find((t) => t.id === table.id)?.rowCount ?? 0,
-        fields: mergeBindingFields([
-          ...table.fields.map(dataMetaFieldToAgentField),
-          ...dataRowsFields,
-        ]),
-      })),
-    }
-  },
+  handler: async (_input, ctx) => describeLoopSources(await visibleTables(ctx)),
 }
 
 // ---------------------------------------------------------------------------

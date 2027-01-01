@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { expectEditorReady } from './helpers'
+import { entryRow, expectEditorReady, saveSelectedDraft, startNewPost } from './helpers'
 
 const EDITOR_PREFS_KEY = 'instatic-editor-prefs'
 const EDITOR_LAYOUT_STORAGE_KEY = 'instatic-editor-layout-v2'
@@ -31,7 +31,7 @@ test.describe('admin navigation', () => {
       await page.getByTestId('account-menu-trigger').click()
       await page.getByTestId('account-menu-go-to-account').click()
       await expect(page).toHaveURL(/\/admin\/account$/)
-      await expect(page.getByRole('tab', { name: 'Profile' })).toBeVisible()
+      await expect(page.getByRole('tab', { name: 'Overview' })).toBeVisible()
     })
   })
 
@@ -92,28 +92,45 @@ test.describe('admin navigation', () => {
       }
     })
 
-    await test.step('global toolbar trailer remains contained on phone width', async () => {
+    await test.step('switch workspaces through the phone sheet', async () => {
       await page.setViewportSize({ width: 390, height: 844 })
-      await page.reload()
-      await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
-      await expectToolbarTrailer(page, 'Open live site')
+      await page.goto('/admin/site')
+      await expectEditorReady(page)
+      const switcher = page.getByRole('button', { name: /Switch workspace/ })
+      const sheet = page.getByRole('dialog', { name: 'Workspaces' })
+      await expect(switcher).toContainText('Site')
+      await expect(page.getByTestId('toolbar-publish-actions-trigger')).toBeInViewport({ ratio: 1 })
       await expectPageContained(page)
-      await expectLocatorContained(
-        page,
-        page.getByTestId('toolbar-settings-btn'),
-        'mobile toolbar settings button',
-      )
-      await expectLocatorContained(
-        page,
-        page.getByTestId('toolbar-open-live-page-btn'),
-        'mobile toolbar open live button',
-      )
-      await expectLocatorContained(
-        page,
-        page.getByTestId('account-menu-trigger'),
-        'mobile toolbar account menu trigger',
-      )
-      await expectNavigationBeforeToolbarTrailer(page)
+      await page.screenshot({ path: '.tmp/evidence/mobile-header-site.png', animations: 'disabled' })
+      await switcher.click()
+      await expect(sheet.getByRole('link')).toHaveText([
+        'Dashboard', 'Site', 'Content', 'Data', 'Media', 'Plugins', 'AI', 'Email', 'Users',
+      ])
+      await expect(sheet.locator('a[aria-current="page"]')).toHaveText('Site')
+      await expectToolbarTrailer(page, 'Open live page')
+      await page.screenshot({ path: '.tmp/evidence/mobile-header-sheet.png', animations: 'disabled' })
+      await page.keyboard.press('Escape')
+      await expect(sheet).toBeHidden()
+      await expect(switcher).toBeFocused()
+      await switcher.click()
+      await sheet.getByRole('link', { name: 'Media', exact: true }).click()
+      await expect(sheet).toBeHidden()
+      await expect(page.getByRole('button', { name: 'Toggle upload queue' })).toBeVisible()
+      await expect(switcher).toContainText('Media')
+      await page.screenshot({ path: '.tmp/evidence/mobile-header-media.png', animations: 'disabled' })
+      await switcher.click()
+      await expect(sheet.locator('a[aria-current="page"]')).toHaveText('Media')
+      await sheet.getByTestId('branch-chip').click()
+      await expect(sheet).toBeHidden()
+      await expect(page.getByRole('menu', { name: 'Branches' })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await switcher.click()
+      await page.setViewportSize({ width: 320, height: 568 })
+      await expectPageContained(page, { width: 320, height: 568 })
+      await expect(sheet.getByRole('link', { name: 'Users' })).toBeInViewport({ ratio: 1 })
+      await page.setViewportSize({ width: 1280, height: 720 })
+      await expect(sheet).toHaveCount(0)
+      await expectToolbarTrailer(page, 'Open live site')
     })
   })
 
@@ -132,10 +149,11 @@ test.describe('admin navigation', () => {
       await page.reload()
       await expect(page.getByTestId('content-explorer-panel')).toBeVisible({ timeout: 20_000 })
 
-      await page.getByRole('button', { name: 'New post', exact: true }).click()
+      await startNewPost(page)
       await page.getByRole('textbox', { name: 'Title', exact: true }).fill(title)
       await page.getByRole('textbox', { name: 'Slug' }).fill(slug)
       await expect(page.getByTestId('content-settings-panel')).toBeVisible()
+      await saveSelectedDraft(page, title)
 
       const leftSidebar = page.getByTestId('left-sidebar')
       const rightSidebar = page.getByTestId('right-sidebar')
@@ -215,11 +233,49 @@ test.describe('admin navigation', () => {
         )
         await page.getByTestId('panel-close-content-settings').click()
         await expect(rightSidebar).toHaveAttribute('data-expanded', 'false')
-        await expectLocatorContained(
-          page,
-          page.getByTestId('panel-close-content-explorer'),
-          'mobile content panel close button after closing settings',
-        )
+        const canvas = page.getByTestId('content-canvas-root')
+        const dock = leftSidebar.getByTestId('left-sidebar-panel-slot')
+        const dockBox = await dock.boundingBox()
+        const canvasBox = await canvas.boundingBox()
+        if (!dockBox || !canvasBox) throw new Error('Expected the phone canvas and dock to be visible')
+        expect(canvasBox.width).toBeGreaterThan(320)
+        expect(canvasBox.height).toBeGreaterThan(dockBox.height)
+        expect(canvasBox.y + canvasBox.height).toBeCloseTo(dockBox.y, 0)
+        await expect(dock).toBeInViewport({ ratio: 1 })
+        await expect(leftSidebar.getByRole('separator')).toBeHidden()
+
+        await entryRow(page, title).click()
+        await expect(rightSidebar).toHaveAttribute('data-expanded', 'false')
+        const titleField = canvas.getByRole('textbox', { name: 'Title', exact: true })
+        const updatedTitle = `Mobile update ${suffix}`
+        await titleField.click()
+        await titleField.fill(updatedTitle)
+        await saveSelectedDraft(page, updatedTitle)
+        await expect(rightSidebar).toHaveAttribute('data-expanded', 'false')
+        await titleField.click()
+        await page.screenshot({ path: '.tmp/evidence/mobile-content-dock.png', animations: 'disabled' })
+
+        await page.getByTestId('panel-close-content-explorer').click()
+        await expect(dock).toBeHidden()
+        await expect.poll(() => canvas.evaluate((node) => node.clientHeight)).toBeGreaterThan(canvasBox.height + 100)
+        await page.getByTestId('panel-rail-content').click()
+        await expect(dock).toBeInViewport({ ratio: 1 })
+        await page.setViewportSize({ width: 1280, height: 720 })
+        await expect(leftSidebar.getByRole('separator')).toHaveAttribute('aria-valuenow', '520')
+      })
+
+      await test.step('a fresh phone Data workspace opens on the grid with the table list accessible', async () => {
+        await page.setViewportSize({ width: 320, height: 568 })
+        await page.goto('/admin/data')
+        const tables = page.getByTestId('data-left-sidebar-panel-slot')
+        const railButton = page.getByTestId('data-panel-rail-tables')
+        await expect(rightSidebar).toHaveAttribute('data-expanded', 'false')
+        await expect(tables).toBeInViewport({ ratio: 1 })
+        await railButton.click()
+        await expect(tables).toBeHidden()
+        await railButton.click()
+        await expect(tables).toBeInViewport({ ratio: 1 })
+        await page.screenshot({ path: '.tmp/evidence/mobile-data-dock.png', animations: 'disabled' })
       })
     } finally {
       await page.evaluate(
@@ -285,21 +341,20 @@ test.describe('admin settings', () => {
 
       await test.step('preference controls write and reload from local storage', async () => {
         const dialog = await openSettings(page, 'Preferences')
-        const autoSave = dialog.getByRole('switch', { name: 'Auto-save' })
-        const delay = dialog.getByRole('combobox', { name: 'Auto-save delay' })
+        // Auto-save retired with live co-editing — the boolean round-trip
+        // rides the confirm-before-delete switch instead.
+        const confirmDelete = dialog.getByRole('switch', { name: 'Confirm before deleting layers' })
         const theme = dialog.getByRole('combobox', { name: 'Theme' })
         const density = dialog.getByRole('combobox', { name: 'UI density' })
         const textSize = dialog.getByRole('combobox', { name: 'UI text size' })
 
-        await expect(autoSave).toHaveAttribute('aria-checked', 'true')
-        await expect(delay).toHaveValue('30 seconds')
+        await expect(confirmDelete).toHaveAttribute('aria-checked', 'false')
         await expect(theme).toHaveValue('Dark')
         await expect(density).toHaveValue('Compact')
         await expect(textSize).toHaveValue('Default')
 
-        await autoSave.click()
-        await expect(autoSave).toHaveAttribute('aria-checked', 'false')
-        await chooseComboboxOption(page, delay, '15 seconds')
+        await confirmDelete.click()
+        await expect(confirmDelete).toHaveAttribute('aria-checked', 'true')
         await chooseComboboxOption(page, theme, 'Light')
         await chooseComboboxOption(page, density, 'Comfortable')
         await chooseComboboxOption(page, textSize, 'Large')
@@ -308,8 +363,7 @@ test.describe('admin settings', () => {
           const raw = localStorage.getItem(key)
           return raw ? JSON.parse(raw) as Record<string, unknown> : {}
         }, EDITOR_PREFS_KEY)
-        expect(savedPrefs.autoSave).toBe(false)
-        expect(savedPrefs.autoSaveDelay).toBe('15')
+        expect(savedPrefs.confirmBeforeDelete).toBe(true)
         expect(savedPrefs.theme).toBe('light')
         expect(savedPrefs.density).toBe('comfortable')
         expect(savedPrefs.textScale).toBe('large')
@@ -320,13 +374,9 @@ test.describe('admin settings', () => {
         await page.reload()
         await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
         const reloadedDialog = await openSettings(page, 'Preferences')
-        await expect(reloadedDialog.getByRole('switch', { name: 'Auto-save' })).toHaveAttribute(
-          'aria-checked',
-          'false',
-        )
         await expect(
-          reloadedDialog.getByRole('combobox', { name: 'Auto-save delay' }),
-        ).toHaveValue('15 seconds')
+          reloadedDialog.getByRole('switch', { name: 'Confirm before deleting layers' }),
+        ).toHaveAttribute('aria-checked', 'true')
         await expect(reloadedDialog.getByRole('combobox', { name: 'Theme' })).toHaveValue(
           'Light',
         )
@@ -346,13 +396,9 @@ test.describe('admin settings', () => {
         await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
 
         const dialog = await openSettings(page, 'Preferences')
-        await expect(dialog.getByRole('switch', { name: 'Auto-save' })).toHaveAttribute(
-          'aria-checked',
-          'true',
-        )
-        await expect(dialog.getByRole('combobox', { name: 'Auto-save delay' })).toHaveValue(
-          '30 seconds',
-        )
+        await expect(
+          dialog.getByRole('switch', { name: 'Confirm before deleting layers' }),
+        ).toHaveAttribute('aria-checked', 'false')
         await expect(dialog.getByRole('combobox', { name: 'Theme' })).toHaveValue('Dark')
         await expect(dialog.getByRole('combobox', { name: 'UI density' })).toHaveValue('Compact')
         await expect(dialog.getByRole('combobox', { name: 'UI text size' })).toHaveValue('Default')
@@ -365,9 +411,12 @@ test.describe('admin settings', () => {
         await page.reload()
         await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
 
+        await page.getByRole('button', { name: /Switch workspace/ }).click()
         const dialog = await openSettings(page, 'Preferences')
         const preferences = dialog.getByRole('region', { name: 'Preferences' })
-        await expect(preferences.getByRole('switch', { name: 'Auto-save' })).toBeVisible()
+        await expect(
+          preferences.getByRole('switch', { name: 'Confirm before deleting layers' }),
+        ).toBeVisible()
         await expect(preferences.getByRole('combobox', { name: 'Theme' })).toBeVisible()
         await expect(preferences.getByRole('combobox', { name: 'UI density' })).toBeVisible()
         await expect(preferences.getByRole('combobox', { name: 'UI text size' })).toBeVisible()
@@ -379,8 +428,8 @@ test.describe('admin settings', () => {
         )
         await expectLocatorContained(
           page,
-          preferences.getByRole('switch', { name: 'Auto-save' }),
-          'mobile settings Auto-save switch',
+          preferences.getByRole('switch', { name: 'Confirm before deleting layers' }),
+          'mobile settings confirm-delete switch',
         )
         await expectLocatorContained(
           page,
@@ -507,20 +556,6 @@ async function expectLocatorContained(
   const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth)
   expect(box.x).toBeGreaterThanOrEqual(-1)
   expect(box.x + box.width).toBeLessThanOrEqual(viewportWidth + 1)
-}
-
-async function expectNavigationBeforeToolbarTrailer(page: Page): Promise<void> {
-  const toolbar = page.getByTestId('toolbar')
-  const navigationBox = await toolbar.getByRole('link', { name: 'Site' }).boundingBox()
-  const settingsBox = await toolbar.getByTestId('toolbar-settings-btn').boundingBox()
-  if (!navigationBox || !settingsBox) {
-    throw new Error('mobile toolbar navigation or settings button had no bounding box')
-  }
-
-  const navigationPrecedesSettings =
-    navigationBox.y < settingsBox.y ||
-    (Math.abs(navigationBox.y - settingsBox.y) <= 1 && navigationBox.x < settingsBox.x)
-  expect(navigationPrecedesSettings).toBe(true)
 }
 
 async function expectStoredWorkspaceLayout(

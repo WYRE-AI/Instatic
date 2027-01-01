@@ -27,9 +27,12 @@ export function UrlControl({
   isOverride,
   disabled,
   layout,
+  labelAction,
 }: ControlProps<string>) {
   const [error, setError] = useState(false)
   const pages = useEditorStore((s) => s.site?.pages ?? EMPTY_PAGES)
+  // An email is read away from the site: its links are whole addresses, or start with {site.url}.
+  const isEmail = useEditorStore((s) => s.editorSurface === 'email')
 
   const current = String(value ?? '')
   const ref = parsePageRef(current)
@@ -45,8 +48,8 @@ export function UrlControl({
   const handlePagePick = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const pageId = e.target.value
     if (!pageId) return
-    // Preserve an existing fragment when re-pointing the link to another page.
-    onChange(propKey, makePageRef(pageId, ref?.fragment))
+    // Preserve the query string and fragment when re-pointing the link to another page.
+    onChange(propKey, makePageRef(pageId, ref?.suffix))
   }
 
   // In URL mode never show a page-ref token in the text field — it isn't a URL.
@@ -66,6 +69,7 @@ export function UrlControl({
       propKey={propKey}
       label={label}
       layout={layout}
+      labelAction={labelAction}
       isOverride={isOverride}
       disabled={disabled}
       labelSuffix={
@@ -77,7 +81,7 @@ export function UrlControl({
       }
     >
       <div className={styles.urlControl}>
-        <SegmentedControl<'url' | 'page'>
+        {!isEmail && <SegmentedControl<'url' | 'page'>
           fullWidth
           aria-label="Link type"
           value={mode}
@@ -86,7 +90,7 @@ export function UrlControl({
             { value: 'url', label: 'URL' },
             { value: 'page', label: 'Page' },
           ]}
-        />
+        />}
 
         {mode === 'page' ? (
           <Select

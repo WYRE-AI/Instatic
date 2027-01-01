@@ -56,22 +56,22 @@ describe('plugin sandbox invariants', () => {
   it('quickjs/vm.ts uses sync QuickJS + ctx.newPromise (no asyncified host functions)', async () => {
     const source = await read('server/plugins/quickjs/vm.ts')
     // Sync variant — asyncified is known to corrupt VM state on the second
-    // async eval (see comment block at the top of vm.ts).
-    expect(source).toContain('getQuickJS')
+    // async eval (see comment block at the top of vm.ts). The WASM binary is
+    // file-embedded and handed to the sync variant explicitly so compiled
+    // single-file server binaries can load it (see release artifacts).
+    expect(source).toContain('RELEASE_SYNC')
+    expect(source).toContain('newVariant(RELEASE_SYNC')
+    expect(source).not.toContain('RELEASE_ASYNC')
     expect(source).not.toContain('newQuickJSAsyncWASMModule')
     expect(source).not.toContain('newAsyncifiedFunction')
     // Deferred VM-side Promise pattern is what we rely on.
     expect(source).toContain('ctx.newPromise()')
   })
 
-  it('modulePackVm.ts sandboxes module packs through QuickJS', async () => {
-    const source = await read('server/plugins/modulePackVm.ts')
-    // Sandboxing now rides the SHARED QuickJS infrastructure (one WASM
-    // singleton + one deadline guard + one ESM shim) rather than a private
-    // copy: getWasmModule/createContext from ./quickjs/vm, the deadline-guarded
-    // eval from ./quickjs/eval. We assert the actual sandbox PROPERTIES are
-    // enforced here, which is stronger than matching the raw import specifier.
-    expect(source).toContain("from './quickjs/vm'") // shared QuickJS WASM singleton
+  it('modulePackVm.ts sandboxes module packs through QuickJS, in the editor too', async () => {
+    const source = await read('src/core/plugins/quickjs/modulePackVm.ts')
+    // We assert the actual sandbox PROPERTIES, which is stronger than matching
+    // the raw import specifier.
     expect(source).toContain('newContext')
     expect(source).toContain('setMemoryLimit') // heap ceiling enforced
     expect(source).toContain('setMaxStackSize') // stack ceiling enforced
@@ -80,6 +80,16 @@ describe('plugin sandbox invariants', () => {
     // (Comments may mention historical context — strip them before scanning.)
     const codeOnly = stripCommentsAndStrings(source)
     expect(codeOnly).not.toMatch(/await\s+import\s*\(.*dataUrl/)
+  })
+
+  it('the editor never imports a module pack into the admin window', async () => {
+    // `modules.register` does not grant what `editor.code` does.
+    const loader = stripCommentsAndStrings(await read('src/core/plugins/editorPluginLoader.ts'))
+    expect(loader.match(/\bimport\s*\(/g) ?? []).toHaveLength(1) // the editor entrypoint's
+    const packLoader = await read('src/admin/pages/plugins/utils/loadModulePack.ts')
+    expect(packLoader).toContain('createModulePackVm')
+    // Only fixed specifiers (emptied above): `import(url)` would run the pack here.
+    expect(stripCommentsAndStrings(packLoader)).not.toMatch(/\bimport\s*\((?!'')/)
   })
 
   it('server/plugins/runtime.ts loads module packs into a sandboxed VM, not a raw dynamic import', async () => {
@@ -174,7 +184,6 @@ describe('plugin sandbox invariants', () => {
       'cms.content.entries.get',
       'cms.content.entries.getBySlug',
       'cms.content.entries.list',
-      'cms.content.entries.moveTable',
       'cms.content.entries.publish',
       'cms.content.entries.update',
       'cms.content.entries.updateMany',
@@ -191,15 +200,32 @@ describe('plugin sandbox invariants', () => {
       'cms.hooks.filter',
       'cms.hooks.on',
       'cms.loops.registerSource',
+      'cms.mail.send',
+      'cms.mail.sendExternal',
       'cms.media.registerStorageAdapter',
       'cms.media.registerUrlTransformer',
       'cms.media.registerVariantDelegate',
+      'cms.media.upsert',
+      'cms.members.deletedSince',
+      'cms.members.emailStatus',
+      'cms.members.ensure',
+      'cms.members.exportProvider',
+      'cms.members.get',
+      'cms.members.invite',
+      'cms.members.sendSignInLink',
+      'cms.members.tags.grant',
+      'cms.members.tags.revoke',
+      'cms.rateLimit.take',
       'cms.routes.register',
       'cms.schedule.cancel',
       'cms.schedule.register',
       'cms.settings.replace',
+      'cms.site.publicUrl',
       'cms.storage.create',
+      'cms.storage.createIfAbsent',
       'cms.storage.delete',
+      'cms.storage.get',
+      'cms.storage.getByKey',
       'cms.storage.list',
       'cms.storage.update',
       'crypto.digest',

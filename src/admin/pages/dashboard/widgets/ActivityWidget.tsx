@@ -14,12 +14,13 @@ import type { ReactNode } from 'react'
 import type { DashboardWidgetRendererProps } from '@core/dashboard'
 import { UserAvatar } from '@admin/shared/UserAvatar'
 import { Widget } from '@ui/components/Widget'
-import { cn } from '@ui/cn'
 import {
   useRecentActivityStats,
   type DashboardActivityEntry,
 } from '../hooks/useDashboardStats'
+import { WidgetLoadError, WidgetRetry } from './WidgetLoadError'
 import styles from './widgets.module.css'
+import { userDisplayLabel } from '@core/users/displayName'
 
 /**
  * Diameter of the actor avatar in the feed row. Picked to fit the
@@ -56,6 +57,8 @@ function actionVerb(action: string): string {
       return 'unscheduled'
     case 'data.row.status':
       return 'changed status of'
+    case 'data.row.publishedAt':
+      return 'changed publish date of'
     case 'data.row.move':
       return 'moved'
     case 'data.author.assign':
@@ -82,6 +85,28 @@ function actionVerb(action: string): string {
       return 'installed plugin pack'
     case 'plugin.settings.update':
       return 'updated settings for'
+    case 'mail.connector.create':
+      return 'added an email connector'
+    case 'mail.connector.delete':
+      return 'removed an email connector'
+    case 'mail.connector.secret':
+      return 'replaced an email connector secret'
+    case 'mail.connector.speed':
+      return 'changed the speed of an email connector'
+    case 'mail.defaults.update':
+      return 'updated the email defaults'
+    case 'mail.template.update':
+      return 'edited email template'
+    case 'mail.template.reset':
+      return 'reset email template'
+    case 'member.app.create':
+      return 'added a member sign-in app'
+    case 'member.app.delete':
+      return 'removed a member sign-in app'
+    case 'user.invite':
+      return 'invited user'
+    case 'user.invite.accept':
+      return 'accepted an admin invitation'
     case 'user.create':
       return 'added user'
     case 'user.update':
@@ -159,10 +184,9 @@ function formatRelative(iso: string): string {
 }
 
 export function ActivityWidget({ span, editing }: DashboardWidgetRendererProps) {
-  const stats = useRecentActivityStats()
+  const { data: stats, loading: isLoading, error, refresh } = useRecentActivityStats()
   const rows = stats?.rows ?? []
-  const isLoading = stats === null
-  const isEmpty = !isLoading && rows.length === 0
+  const isEmpty = stats !== null && rows.length === 0
 
   return (
     <Widget
@@ -173,21 +197,22 @@ export function ActivityWidget({ span, editing }: DashboardWidgetRendererProps) 
       span={span}
       editing={editing}
       loading={isLoading}
+      action={<WidgetRetry error={error} editing={editing} onRetry={refresh} />}
     >
+      <WidgetLoadError message={error} />
       <div className={styles.feed}>
         {isEmpty && (
-          <p className={cn(styles.feedTime, styles.feedEmpty)}>
-            Nothing has happened yet — edits, publishes, and plugin changes
-            will appear here.
+          <p className={styles.widgetHint}>
+            Nothing has happened yet. Edits, publishes and plugin changes will appear here.
           </p>
         )}
-        {!isLoading && !isEmpty && rows.map((r) => (
+        {rows.map((r) => (
           <div key={r.id} className={styles.feedRow}>
             {r.actor ? (
               <UserAvatar
                 user={r.actor}
                 size={AVATAR_SIZE}
-                alt={`Avatar for ${r.actor.displayName || r.actor.email}`}
+                alt={`Avatar for ${userDisplayLabel(r.actor)}`}
               />
             ) : (
               <span className={styles.feedSystemAvatar} title="System" aria-hidden="true">

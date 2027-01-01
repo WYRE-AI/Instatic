@@ -1,3 +1,4 @@
+import { BRANCH_HEADER } from '@core/branches'
 import { reconcileSiteExplorerOrganization, type SiteDocument, type SiteShell } from '@core/page-tree'
 import type {
   IPersistenceAdapter,
@@ -7,7 +8,7 @@ import type {
 } from './types'
 import { SaveConflictError, SaveConflictsEnvelopeSchema } from './saveConflict'
 import { parseJsonResponse } from '@core/utils/jsonValidate'
-import { assertOk, readEnvelope, type FetchLike } from '@core/http'
+import { assertOk, readEnvelope, withAmbientHeaders, type FetchLike } from '@core/http'
 import {
   CmsSiteEnvelopeSchema,
   CmsSiteDocumentSaveEnvelopeSchema,
@@ -23,7 +24,7 @@ import { savedLayoutFromRow } from '@core/data/layoutFromRow'
 import type { VisualComponent } from '@core/visualComponents'
 import type { SavedLayout } from '@core/layouts'
 
-const defaultFetch: FetchLike = (input, init) => globalThis.fetch(input, init)
+const defaultFetch: FetchLike = (input, init) => globalThis.fetch(input, withAmbientHeaders(init))
 
 export class CmsAdapter implements IPersistenceAdapter {
   private readonly fetchImpl: FetchLike
@@ -110,7 +111,10 @@ export class CmsAdapter implements IPersistenceAdapter {
     const res = await this.fetchImpl(`${this.basePath}/site-document`, {
       method: 'PUT',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(opts.branchId ? { [BRANCH_HEADER]: opts.branchId } : {}),
+      },
       body: JSON.stringify(body),
     })
     if (res.status === 409) {

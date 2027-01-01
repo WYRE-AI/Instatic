@@ -15,12 +15,15 @@ import type { PageNode } from '@core/page-tree'
 import {
   ENTRY_FIELD_FILTER_KEY,
   ENTRY_FIELD_SOURCE_ID,
+  EntryFieldSource,
   resolveEntryFieldItems,
+  resolveLoopDirection,
   type EntryFieldMedia,
   type LoopItem,
 } from '@core/loops'
 import type { TemplateRenderDataContext } from '@core/templates/dynamicBindings'
-import { resolveHtmlTag } from '@modules/base/utils/htmlTag'
+import { resolveHtmlTag } from '@core/htmlAttributes'
+import { htmlAttributesAttr } from './htmlAttributesEmit'
 import { injectNodeClassIds, injectNodeId, injectNodeInlineStyles } from './classInjection'
 import { escapeHtml } from './utils'
 import type { RenderConfig, RenderAccumulators, RenderNodeFn } from './renderConfig'
@@ -117,7 +120,12 @@ export function renderLoop(
     acc.infiniteLoopIds.add(loopId)
   }
 
-  // Wrapper element — author-selectable via the shared htmlTag helper
+  // Author attributes — normalised, escaped, and filtered by the shared
+  // sanitiser, which reserves the `data-instatic-*` prefix so the loop's own
+  // bookkeeping above can't be redirected from the attributes panel.
+  attrs += htmlAttributesAttr(props.htmlAttributes)
+
+  // Wrapper element — author-selectable via the shared tag controls
   // (defaults to 'div'). `resolveHtmlTag` always returns a safe lowercase
   // tag name, so it's already escape-safe for interpolation.
   const tag = resolveHtmlTag(props.tag, props.customTag)
@@ -149,7 +157,7 @@ function resolveLoopData(node: PageNode, config: RenderConfig) {
   const resolved = resolveEntryFieldItems(value, {
     offset: typeof node.props.offset === 'number' ? node.props.offset : 0,
     limit: typeof node.props.limit === 'number' ? node.props.limit : 10,
-    direction: node.props.direction === 'desc' ? 'desc' : 'asc',
+    direction: resolveLoopDirection(node.props.direction, EntryFieldSource),
     mediaByReference: config.mediaAssets as ReadonlyMap<string, EntryFieldMedia> | undefined,
   })
   return {

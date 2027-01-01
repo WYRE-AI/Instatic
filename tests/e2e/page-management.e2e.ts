@@ -1,8 +1,11 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import {
+  ANONYMOUS_STATE,
   canvasFrame,
+  completeStepUp,
   createPage,
   insertNotchModule,
+  login,
   openSiteEditor,
   openSitePanel,
   setPropValue,
@@ -152,6 +155,11 @@ test.describe('page management', () => {
       'publish actions trigger',
     )
   })
+})
+
+test.describe('page scheduling', () => {
+  // Step-up rotates the session token, so this does not use the shared login.
+  test.use({ storageState: ANONYMOUS_STATE })
 
   test('schedules the active page and surfaces it in the dashboard lineup (PUBLISH-002)', async ({
     page,
@@ -161,6 +169,7 @@ test.describe('page management', () => {
     const slug = `scheduled-page-${suffix}`
     const draftText = `Scheduled page content ${suffix}`
 
+    await login(page)
     await openSiteEditor(page)
     await createPage(page, name, slug)
     await insertNotchModule(page, 'text')
@@ -172,11 +181,32 @@ test.describe('page management', () => {
 
       const dialog = page.getByRole('dialog', { name: 'Schedule this page' })
       await expect(dialog).toBeVisible()
+      const picker = dialog.getByRole('dialog', { name: 'Schedule when to publish this page' })
+      const viewport = page.viewportSize()!
+      for (const width of [viewport.width, 360]) {
+        await page.setViewportSize({ width, height: viewport.height })
+        const outer = (await dialog.boundingBox())!
+        const inner = (await picker.boundingBox())!
+        const left = inner.x - outer.x
+        const right = outer.x + outer.width - inner.x - inner.width
+        expect(left).toBeGreaterThanOrEqual(0)
+        expect(Math.abs(left - right)).toBeLessThan(1)
+        const calendar = (await picker.getByRole('region', { name: 'Calendar' }).boundingBox())!
+        const time = (await picker.getByRole('region', { name: 'Time' }).boundingBox())!
+        if (width === 360) expect(time.y).toBeGreaterThanOrEqual(calendar.y + calendar.height)
+        else expect(time.x).toBeGreaterThanOrEqual(calendar.x + calendar.width)
+        expect(time.x + time.width).toBeLessThanOrEqual(inner.x + inner.width)
+      }
+      await page.setViewportSize(viewport)
       await dialog.getByRole('button', { name: 'Confirm' }).click()
+      // Scheduling a page asks for the password, as publishing one does.
+      await expect(page.getByTestId('step-up-dialog')).toBeVisible()
+      await completeStepUp(page)
       await expect(dialog).toBeHidden({ timeout: 20_000 })
     })
 
-    await test.step('the dashboard reports the scheduled page row', async () => {
+    await test.step('the dashboard shows the exact route and marks the page overdue when its time passes', async () => {
+      await page.clock.install()
       await page.goto('/admin/dashboard')
       await expect(page).toHaveURL(/\/admin\/dashboard$/)
 
@@ -186,8 +216,22 @@ test.describe('page management', () => {
 
       const publishLineup = page.locator('[data-widget="publish"]')
       await expect(publishLineup).toContainText('Publish lineup')
-      await expect(publishLineup).toContainText(`/${slug}`)
-      await expect(publishLineup).toContainText('scheduled')
+      const path = `/${slug}`
+      const scheduledRow = publishLineup.getByRole('link').filter({ has: page.getByText(path, { exact: true }) })
+      await expect(scheduledRow).toContainText('scheduled')
+      const time = scheduledRow.locator('time')
+      await expect(time).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
+      const scheduledAt = await time.getAttribute('datetime')
+      const now = await page.evaluate(() => Date.now())
+      const refreshed = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === '/admin/api/cms/dashboard/publish-lineup' && response.ok())
+      await page.clock.fastForward(Math.max(0, Date.parse(scheduledAt ?? '') - now) + 1_000)
+      await refreshed
+      await expect(scheduledRow).toContainText('overdue')
+
+      await scheduledRow.press('Enter')
+      await expect(page).toHaveURL(new RegExp('/admin/site\\?page=' + slug + '$'))
+      await expect(canvasFrame(page).getByText(draftText)).toBeVisible()
     })
   })
 })

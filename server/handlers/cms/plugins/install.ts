@@ -19,14 +19,14 @@
  * `runPluginLifecycleHook` and `runPluginMigrate` in `./lifecycle.ts` and
  * `../../../plugins/runtime`; the on-disk side lives in `./shared.ts`.
  */
-import { gt as semverGt, lt as semverLt } from 'semver'
+import { syncPluginMailTemplates } from '../../../mail/pluginTemplates'
+import { forgetHeldMailOutcomes } from '../../../plugins/host/handlers/mail'
+import { lt as semverLt } from 'semver'
 import type { DbClient } from '../../../db/client'
 import type { AuthUser } from '../../../repositories/users'
-import {
-  getInstalledPlugin,
-  installPlugin,
-  setPluginLifecycleStatus,
-} from '../../../repositories/plugins'
+import { getInstalledPlugin, setPluginLifecycleStatus } from '../../../repositories/plugins'
+import { assertNoNestedPluginId, NestedPluginIdError } from '../../../plugins/nestedPluginIds'
+import { pluginRecordRekeyProblem } from '../../../repositories/pluginRecords'
 import { parsePluginManifest } from '@core/plugins/manifest'
 import type {
   InstalledPlugin,
@@ -34,6 +34,7 @@ import type {
   PluginPermission,
 } from '@core/plugin-sdk'
 import { readPluginPackage } from '../../../plugins/package'
+import { pluginHostIncompatibility } from '../../../plugins/hostCompatibility'
 import {
   loadPluginModulePack,
   loadPluginServerEntrypoint,
@@ -43,7 +44,7 @@ import {
   unloadPlugin,
 } from '../../../plugins/runtime'
 import {
-  activateSandboxedPluginModulePack,
+  activatePluginModulePack,
   deactivatePluginModulePack,
 } from '@core/plugins/modulePackLoader'
 import { broadcastPluginEvent } from '../../../plugins/eventBroadcaster'
@@ -65,6 +66,7 @@ import {
 } from './shared'
 import { runPluginLifecycleHook } from './lifecycle'
 import { maybeAutoInstallPluginPack, type PluginPackSummary } from './pack'
+import { resourcesToRekey, storePluginManifest } from './storeManifest'
 
 // ---------------------------------------------------------------------------
 // GET / POST /admin/api/cms/plugins  (list + JSON install)
@@ -88,17 +90,29 @@ export async function handlePluginsCollection(
     if (!body) return badRequest('Invalid plugin manifest')
     try {
       // JSON-installed plugins have no on-disk package — only the zip-install
-      // path writes files and assigns `assetBasePath`. Drop any caller-supplied
-      // value before validating so a malicious manifest cannot point the
+      // path writes files and assigns `assetBasePath` and `assetVersions`. Drop
+      // any caller-supplied value before validating so a malicious manifest cannot point the
       // filesystem sinks at attacker-chosen paths.
       const rawManifest: Record<string, unknown> = body.manifest ?? body
-      const sanitizedInput = { ...rawManifest, assetBasePath: undefined }
+      const sanitizedInput = { ...rawManifest, assetBasePath: undefined, assetVersions: undefined }
       const manifest = parsePluginManifest(sanitizedInput)
+      const incompatible = refuseIncompatibleHost(manifest)
+      if (incompatible) return incompatible
       const grantedPermissions = readPermissionGrants(body.grantedPermissions)
       const grantError = assertPluginPermissionGrants(manifest, grantedPermissions)
       if (grantError) return grantError
-      const installed = await installPlugin(db, manifest, grantedPermissions)
+      const nested = await refuseNestedPluginId(db, manifest.id)
+      if (nested) return nested
+      forgetHeldMailOutcomes(manifest.id)
+      // A JSON install over an existing plugin is an upgrade of its manifest:
+      // stored record keys must follow a changed `uniqueField` here too.
+      const existingResult = await getInstalledPlugin(db, manifest.id)
+      const previous = existingResult?.kind === 'ok' ? existingResult.plugin.manifest : null
+      const { plugin: installed } = await storePluginManifest(db, previous, manifest, grantedPermissions, {
+        restoring: false,
+      })
       const updatedResult = await setPluginLifecycleStatus(db, installed.id, 'active')
+      await syncPluginMailTemplates(db)
       const plugin = (updatedResult?.kind === 'ok' ? updatedResult.plugin : null) ?? installed
       await recordPluginAuditEvent(db, user, req, 'plugin.install', plugin.id)
       broadcastPluginEvent({
@@ -114,6 +128,30 @@ export async function handlePluginsCollection(
   }
 
   return methodNotAllowed()
+}
+
+/**
+ * A plugin that needs a newer Instatic is refused before anything is written
+ * (files, the row, a running version's teardown): an install or update that
+ * could only end parked in `error` is not started.
+ */
+function refuseIncompatibleHost(manifest: PluginManifest): Response | null {
+  const problem = pluginHostIncompatibility(manifest)
+  return problem ? badRequest(problem) : null
+}
+
+/**
+ * The early answer, before a package's files are written. The check that
+ * counts runs again where the row is written (`storePluginManifest`).
+ */
+async function refuseNestedPluginId(db: DbClient, pluginId: string): Promise<Response | null> {
+  try {
+    await assertNoNestedPluginId(db, pluginId)
+    return null
+  } catch (err) {
+    if (err instanceof NestedPluginIdError) return badRequest(err.message)
+    throw err
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -153,8 +191,13 @@ export async function handlePackageInstall(
 
   try {
     const pluginPackage = await readPluginPackage(file)
+    const incompatible = refuseIncompatibleHost(pluginPackage.manifest)
+    if (incompatible) return incompatible
     const grantError = assertPluginPermissionGrants(pluginPackage.manifest, grantedPermissions)
     if (grantError) return grantError
+
+    const nested = await refuseNestedPluginId(db, pluginPackage.manifest.id)
+    if (nested) return nested
 
     // Detect upgrade vs. fresh install BEFORE writing assets. The repository
     // does an upsert, but the lifecycle and rollback semantics differ
@@ -179,10 +222,23 @@ export async function handlePackageInstall(
       grantedPermissions,
     }
 
-    if (existing && semverGt(pluginPackage.manifest.version, existing.version)) {
-      return await installUpgradeFromPackage({ ...ctx, existing })
+    // Anything still here is installed at the same version or lower, and the
+    // lower case already returned. So `existing` means upgrade-or-reinstall,
+    // and both belong on the upgrade path: it deactivates the running version
+    // before replacing its files, runs `migrate`, and rolls back on failure.
+    // The fresh path does none of that — it was written for a plugin that is
+    // not there, and re-uploading the same version used to fall into it,
+    // running `install` again on a live plugin with no rollback if it threw.
+    try {
+      if (existing) {
+        return await installUpgradeFromPackage({ ...ctx, existing })
+      }
+      return await installFreshFromPackage(ctx)
+    } finally {
+      // Installed, upgraded or rolled back: the email templates in the
+      // catalogue are the ones the installed manifest declares now.
+      await syncPluginMailTemplates(db)
     }
-    return await installFreshFromPackage(ctx)
   } catch (err) {
     return badRequest(getErrorMessage(err, 'Invalid plugin package'))
   }
@@ -205,13 +261,17 @@ async function installFreshFromPackage(ctx: InstallContext): Promise<Response> {
   const { db, options, user, req, pluginPackage, grantedPermissions } = ctx
   // `uploadsDir` was checked by the caller; assert to narrow the type.
   if (!options.uploadsDir) throw new Error('uploadsDir required')
+  // A new install inherits nothing from an earlier one of the same id.
+  forgetHeldMailOutcomes(pluginPackage.manifest.id)
 
   const manifest = await writePluginPackageFiles(
     options.uploadsDir,
     pluginPackage.manifest,
     pluginPackage.files,
   )
-  const installed = await installPlugin(db, manifest, grantedPermissions)
+  const { plugin: installed } = await storePluginManifest(db, null, manifest, grantedPermissions, {
+    restoring: false,
+  })
   const installLifecycle = await runPluginLifecycleHook(db, installed, options, 'install', 'installed')
   if (!installLifecycle.ok) {
     return jsonResponse(
@@ -274,13 +334,18 @@ interface UpgradeContext extends InstallContext {
  * Order of operations:
  *   1. Run old version's `deactivate(api)` and unregister its module pack.
  *   2. Write the new version's assets to its own version-stamped dir
- *      (`/uploads/plugins/{id}/{newVersion}/`). The old version's dir is
- *      preserved on disk until step 6 — that's what makes rollback cheap.
+ *      (`/uploads/plugins/{id}/{newVersion}/`). The old version's dir stays on
+ *      disk — that's what makes rollback cheap, and published pages still
+ *      link it by version (see step 6).
  *   3. Replace the DB row with the new manifest (settings, granted
  *      permissions from the user's confirmation, installed_at preserved).
+ *      In the same transaction, withdraw the app scopes the new manifest
+ *      dropped or reworded (`storePluginManifest`).
  *   4. Run new version's `migrate({ fromVersion }, api)`.
  *   5. Run new version's `activate(api)`.
- *   6. Delete the OLD version's asset dir.
+ *   6. Leave the OLD version's asset dir alone. Baked pages reference plugin
+ *      frontend assets by version, so the next publish retires it
+ *      (`sweepStalePluginVersionAssets`), not the upgrade.
  *
  * Any failure in steps 4 or 5 triggers a rollback: revert the DB row to
  * the previous manifest, delete the new version's assets, re-activate the
@@ -294,6 +359,25 @@ async function installUpgradeFromPackage(ctx: UpgradeContext): Promise<Response>
   const newVersion = pluginPackage.manifest.version
   const pluginId = existing.id
 
+  // 0. A resource that gains or changes its `uniqueField` needs every stored
+  //    record to take a distinct key. Check before touching anything, so an
+  //    upgrade that cannot work is refused with the old version still running.
+  for (const { resource, capped } of resourcesToRekey(existing.manifest, pluginPackage.manifest, false)) {
+    if (resource.uniqueField === undefined) continue
+    const problem = await pluginRecordRekeyProblem(
+      db,
+      { pluginId, resourceId: resource.id },
+      resource.uniqueField,
+      { capped },
+    )
+    if (problem) {
+      return jsonResponse(
+        { error: `This version cannot be installed: ${problem}`, ...(await pluginsPayload(db)) },
+        { status: 400 },
+      )
+    }
+  }
+
   // 1. Deactivate the old version. Best-effort — a deactivate failure
   //    shouldn't prevent the upgrade from proceeding (the new version is
   //    about to replace it anyway). We log and move on.
@@ -306,16 +390,46 @@ async function installUpgradeFromPackage(ctx: UpgradeContext): Promise<Response>
     pluginPackage.files,
   )
 
+  // Any failure from here on restores the old version end-to-end.
+  const failUpgrade = async (err: unknown): Promise<Response> => {
+    const failureMessage = lifecycleErrorMessage(err)
+    console.error(`[plugin:${pluginId}] upgrade ${fromVersion} → ${newVersion} failed:`, err)
+    await rollbackUpgrade({ db, options, existing, newManifest })
+    return jsonResponse(
+      {
+        error: `Upgrade failed: ${failureMessage}. Rolled back to version ${fromVersion}.`,
+        ...(await pluginsPayload(db)),
+      },
+      { status: 400 },
+    )
+  }
+
   // 3. Replace DB row. `installPlugin` upserts — settings_json + installed_at
-  //    are preserved by the SET clause (it doesn't reference them).
-  const upgraded = await installPlugin(db, newManifest, grantedPermissions)
+  //    are preserved by the SET clause (it doesn't reference them). In the
+  //    same transaction, before any new code runs, stored record keys follow
+  //    the new declaration and the app scopes this version dropped or
+  //    reworded are withdrawn. A record written since the check in step 0 can
+  //    still collide; that fails here and takes the rollback path. A rollback
+  //    does not bring withdrawn scopes back: the member is simply asked again.
+  let upgraded: InstalledPlugin
+  let withdrawnAppScopes: string[]
+  try {
+    ;({ plugin: upgraded, withdrawnAppScopes } = await storePluginManifest(
+      db,
+      existing.manifest,
+      newManifest,
+      grantedPermissions,
+      { restoring: false },
+    ))
+  } catch (err) {
+    return failUpgrade(err)
+  }
   // Refresh settings cache from the upserted row (merging decrypted secrets)
   // so the worker's `loadPluginServerEntrypoint` seeds the right values into
   // the worker's local mirror.
   await primePluginSettingsCache(db, upgraded)
 
-  // 4 + 5. Try to migrate then activate. On any failure we restore the old
-  //        version end-to-end.
+  // 4 + 5. Try to migrate then activate.
   try {
     const upgradedManifest = pluginManifestWithGrants(upgraded)
     const loaded = await loadPluginServerEntrypoint(upgradedManifest, options.uploadsDir)
@@ -330,7 +444,7 @@ async function installUpgradeFromPackage(ctx: UpgradeContext): Promise<Response>
       // server-side hooks may still work without a registered module pack.
       try {
         const pack = await loadPluginModulePack(upgradedManifest, options.uploadsDir)
-        if (pack) activateSandboxedPluginModulePack(upgradedManifest, pack)
+        if (pack) activatePluginModulePack(upgradedManifest, pack)
       } catch (err) {
         console.error(`[plugin:${pluginId}] post-upgrade module pack load failed`, err)
       }
@@ -340,24 +454,19 @@ async function installUpgradeFromPackage(ctx: UpgradeContext): Promise<Response>
     }
     await setPluginLifecycleStatus(db, pluginId, 'active')
   } catch (err) {
-    const failureMessage = lifecycleErrorMessage(err)
-    console.error(`[plugin:${pluginId}] upgrade ${fromVersion} → ${newVersion} failed:`, err)
-    await rollbackUpgrade({ db, options, existing, newManifest })
-    return jsonResponse(
-      {
-        error: `Upgrade failed: ${failureMessage}. Rolled back to version ${fromVersion}.`,
-        ...(await pluginsPayload(db)),
-      },
-      { status: 400 },
-    )
+    return failUpgrade(err)
   }
 
-  // 6. Drop the old version's assets. With worker isolation, plugin server
-  //    files no longer live in the host process's `bun --watch` graph
-  //    (they're imported inside the worker), so deleting them here doesn't
-  //    race the response write — straightforward `await rm` is safe in
-  //    both dev and production.
-  await removePluginVersionAssets(options.uploadsDir, pluginId, fromVersion)
+  // 6. The old version's files STAY. Published pages link plugin frontend
+  //    assets by version (`/uploads/plugins/<id>/<version>/frontend/…`), and
+  //    those artefacts are only rewritten by a publish — so deleting here
+  //    404'd every page already on disk. On a real site an upgrade took out
+  //    jQuery, GSAP, Lenis, Splide and the boot script across every page at
+  //    once, with no warning and no prompt to re-publish.
+  //
+  //    The next publish retires them, because that is the moment the URLs
+  //    stop pointing at this version: `sweepStalePluginVersionAssets` in
+  //    `server/publish/stalePluginAssets.ts`.
 
   // Re-fetch so the response carries the post-activation row (settings,
   // lifecycle = 'active', etc.).
@@ -372,6 +481,7 @@ async function installUpgradeFromPackage(ctx: UpgradeContext): Promise<Response>
   await recordPluginAuditEvent(db, user, req, 'plugin.update', pluginId, {
     fromVersion,
     toVersion: newVersion,
+    ...(withdrawnAppScopes.length > 0 ? { withdrawnAppScopes } : {}),
   })
   broadcastPluginEvent({
     kind: 'updated',
@@ -411,7 +521,8 @@ async function teardownPreviousVersion(
 ): Promise<void> {
   try {
     const manifest = pluginManifestWithGrants(plugin)
-    if (manifest.entrypoints?.server) {
+    // A version that needs a newer Instatic was never loaded: no hook to run.
+    if (manifest.entrypoints?.server && pluginHostIncompatibility(manifest) === null) {
       await loadPluginServerEntrypoint(manifest, uploadsDir)
       await runPluginLifecycle(db, pluginId, 'deactivate')
     }
@@ -444,18 +555,42 @@ async function rollbackUpgrade(args: {
   const { db, options, existing, newManifest } = args
   const pluginId = existing.id
 
-  // Restore DB row to previous manifest + grants. The upsert preserves
-  // settings + installed_at automatically.
-  const restored = await installPlugin(
-    db,
-    pluginManifestWithGrants(existing),
-    existing.grantedPermissions,
-  )
+  // Restore DB row to previous manifest + grants (the upsert preserves
+  // settings + installed_at) and put the stored record keys back to what
+  // that version declares, in one transaction. If even that fails, stop:
+  // the row and keys are whatever the last successful transaction left
+  // (consistent with each other), nothing is loaded, and the plugin says why.
+  let restored: InstalledPlugin
+  try {
+    ;({ plugin: restored } = await storePluginManifest(
+      db,
+      newManifest,
+      pluginManifestWithGrants(existing),
+      existing.grantedPermissions,
+      { restoring: true },
+    ))
+  } catch (err) {
+    console.error(`[plugin:${pluginId}] rollback could not restore version ${existing.version}`, err)
+    await unloadPlugin(pluginId)
+    deactivatePluginModulePack(pluginId)
+    await setPluginLifecycleStatus(
+      db,
+      pluginId,
+      'error',
+      `Upgrade to ${newManifest.version} failed and version ${existing.version} could not be restored: ${lifecycleErrorMessage(err)}`,
+    )
+    return
+  }
 
   // Drop new version assets — the upgrade didn't take. With worker
   // isolation, plugin server files no longer live in the host's `bun
   // --watch` graph; plain `await rm` is safe.
-  if (options.uploadsDir) {
+  //
+  // NOT when the versions match. A same-version reinstall writes into the
+  // directory the restored manifest still points at, so deleting "the new
+  // version" here would delete the only copy and leave every published page
+  // linking a 404. Restoring the row is the whole rollback in that case.
+  if (options.uploadsDir && newManifest.version !== existing.version) {
     await removePluginVersionAssets(options.uploadsDir, pluginId, newManifest.version)
   }
 
@@ -472,7 +607,7 @@ async function rollbackUpgrade(args: {
       && restoredManifest.grantedPermissions?.includes('modules.register')
     ) {
       const pack = await loadPluginModulePack(restoredManifest, options.uploadsDir)
-      if (pack) activateSandboxedPluginModulePack(restoredManifest, pack)
+      if (pack) activatePluginModulePack(restoredManifest, pack)
     }
     if (restoredManifest.entrypoints?.server) {
       const loaded = await loadPluginServerEntrypoint(restoredManifest, options.uploadsDir)

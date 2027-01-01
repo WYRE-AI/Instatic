@@ -12,6 +12,7 @@
 
 import type { Page, PageNode, SiteDocument } from '@core/page-tree'
 import type {
+  ClosedContent,
   LoopFetchResult,
   LoopItem,
   PrefetchedLoopEntitySource,
@@ -22,8 +23,16 @@ import { loopSourceRegistry } from '@core/loops/registry'
 import { firstImagePathFromMarkdown } from '@core/markdown/renderMarkdown'
 import { normalizeRouteBase } from '@core/templates/templateMatching'
 import { publicDataUserFromParts } from '@core/data/publicDataUser'
-import type { PublishedDataRow } from '@core/data/schemas'
+import type { DataField, DataRowCells, DataTable, PublishedDataRow } from '@core/data/schemas'
+import { collectMediaIds, resolveLoopDirection, resolveMediaIdsToPaths, resolvedMediaOverlay, type LoopDirection } from '@core/loops'
 import type { DbClient } from '../db/client'
+import { canReadTable, canSeeEveryDraftRow, seesOnlyOwnRows, type DataPrincipal } from '../auth/dataAccess'
+import { isMainScope, MAIN_SCOPE, type BranchScope } from '../branches/scope'
+import { listDataTables } from '../repositories/data/tables'
+import { closedContentFor, getAccessIndex } from './accessGate'
+import { getPublishVersion } from './publishState'
+import { getLatestPublishedSiteSnapshot } from '../repositories/publish'
+import { resolveTemplateChain } from '@core/templates'
 import { walkRenderTree } from './renderTreeWalk'
 
 /**
@@ -40,15 +49,31 @@ interface ResolvedLoopData extends LoopFetchResult {
 type LoopDataMap = Map<string, ResolvedLoopData>
 
 /**
- * Project a published data row into a LoopItem. The single-row route uses
- * this to seed the publisher's entry stack with one frame representing the
- * row being viewed.
+ * Seed the publisher's entry stack with one frame representing the row being
+ * viewed (entry routes, branch previews, draft previews).
+ *
+ * The table's media fields are resolved to public paths exactly like the
+ * `data.rows` loop source does, so `{currentEntry.<mediaField>}` renders the
+ * same URL on an entry route as inside a loop — not the raw media id.
+ */
+export async function publishedDataRowToEntryItem(
+  db: DbClient,
+  row: PublishedDataRow,
+  fields: readonly DataField[],
+): Promise<LoopItem> {
+  const mediaPathMap = await resolveMediaIdsToPaths(db, collectMediaIds([{ cells_json: row.cells }], fields))
+  return publishedDataRowToLoopItem(row, resolvedMediaOverlay(row.cells as DataRowCells, fields, mediaPathMap))
+}
+
+/**
+ * Project a published data row into a LoopItem.
  *
  * `cells` are spread first so all table-defined fields are available in
- * bindings by their field id. System fields (id, tableId, author, etc.)
- * are overlaid after so they can never be shadowed by a user-defined cell.
+ * bindings by their field id, then `mediaOverlay` replaces media ids with
+ * resolved paths. System fields (id, tableId, author, etc.) are overlaid
+ * after so they can never be shadowed by a user-defined cell.
  */
-export function publishedDataRowToLoopItem(row: PublishedDataRow): LoopItem {
+function publishedDataRowToLoopItem(row: PublishedDataRow, mediaOverlay: DataRowCells): LoopItem {
   const tableRouteBase = normalizeRouteBase(row.tableRouteBase || `/${row.tableSlug}`)
   const permalink = `${tableRouteBase === '/' ? '' : tableRouteBase}/${row.slug}`
 
@@ -72,6 +97,7 @@ export function publishedDataRowToLoopItem(row: PublishedDataRow): LoopItem {
       // Cells — primary data, spread first so bindings can reference any
       // user-defined field by its fieldId.
       ...row.cells,
+      ...mediaOverlay,
       // System identity (overlay after cells so these are never shadowed)
       id: row.rowId,
       rowId: row.rowId,
@@ -144,7 +170,8 @@ interface LoopProps {
   sourceId: string
   filters: Record<string, unknown>
   orderBy: string
-  direction: 'asc' | 'desc'
+  /** The author's pick, or `undefined`: resolve with `resolveLoopDirection`. */
+  direction: LoopDirection | undefined
   limit: number
   offset: number
   pagination: 'none' | 'infinite'
@@ -160,7 +187,7 @@ export function readLoopProps(node: PageNode): LoopProps {
         ? (props.filters as Record<string, unknown>)
         : {},
     orderBy: typeof props.orderBy === 'string' ? props.orderBy : '',
-    direction: props.direction === 'asc' ? 'asc' : 'desc',
+    direction: props.direction === 'asc' || props.direction === 'desc' ? props.direction : undefined,
     limit: typeof props.limit === 'number' && props.limit > 0 ? Math.floor(props.limit) : 10,
     offset: typeof props.offset === 'number' && props.offset >= 0 ? Math.floor(props.offset) : 0,
     pagination: props.pagination === 'infinite' ? 'infinite' : 'none',
@@ -223,7 +250,17 @@ function readPageNumber(url: URL | undefined, loopNodeId: string): number {
 async function resolveOneLoop(
   node: PageNode,
   source: PrefetchedLoopEntitySource,
-  ctx: { db: DbClient; site: SiteDocument; url?: URL; request?: SourceRequestContext },
+  ctx: {
+    db: DbClient
+    site: SiteDocument
+    url?: URL
+    requestFor?: (source: PrefetchedLoopEntitySource) => Promise<SourceRequestContext>
+    branchId?: string
+    drafts?: boolean
+    closed?: ClosedContent
+    openTableIds?: ReadonlySet<string>
+    publicTableIds?: ReadonlySet<string>
+  },
 ): Promise<ResolvedLoopData> {
   const props = readLoopProps(node)
   const pageNumber = props.pagination === 'infinite' ? readPageNumber(ctx.url, node.id) : 1
@@ -235,17 +272,26 @@ async function resolveOneLoop(
     offset = props.offset + (pageNumber - 1) * props.pageSize
   }
 
+  // Built for this source alone: a shared source and a per-visitor one in
+  // the same render are told different things (`loopSourceRequest.ts`).
+  const request = ctx.requestFor ? await ctx.requestFor(source) : undefined
+
   const fetchCtx: SourceFetchContext = {
     db: ctx.db,
     site: ctx.site,
     filters: props.filters,
     orderBy: props.orderBy || (source.orderByOptions[0]?.id ?? ''),
-    direction: props.direction,
+    direction: resolveLoopDirection(props.direction, source),
     limit,
     offset,
-    // Request context — present only when rendering inside a Layer C hole.
-    // Built-in publish-time sources ignore it.
-    request: ctx.request,
+    // Request context — present only for a request-time render (a Layer C
+    // hole, a preview). Built-in publish-time sources ignore it.
+    request,
+    branchId: ctx.branchId,
+    drafts: ctx.drafts,
+    closed: ctx.closed,
+    openTableIds: ctx.openTableIds,
+    publicTableIds: ctx.publicTableIds,
   }
 
   try {
@@ -272,16 +318,84 @@ async function resolveOneLoop(
  * params drive infinite-loading slices. When absent (e.g. SSR for
  * editor preview) every loop renders page 1.
  */
+/** What `draftLoopRowsFor` decides, as options for `prefetchLoopData`. */
+export interface ReaderLoopRows {
+  branchId: string
+  drafts: boolean
+  openTableIds?: ReadonlySet<string>
+  publicTableIds?: ReadonlySet<string>
+  closed?: ClosedContent
+}
+
+/**
+ * Which rows an admin render may feed its loops for one signed-in reader. A
+ * page's loops can bind any table, so the render shows that reader what the
+ * Data workspace would, plus what any visitor can open:
+ *
+ *   - a reader reads the rendered branch, drafts included, from the tables
+ *     it can open;
+ *   - one held to its own rows (`seesOnlyOwnRows`) reads what is published, which lives on main, from the
+ *     tables it can open. A `data` table has no published rows, so it stays
+ *     shut for this reader;
+ *   - published rows a visitor can reach by their own address (pages, and
+ *     entries of a post type the published site has an entry template for)
+ *     go to every reader as they would to a visitor, except from a table or
+ *     page the site limits to members.
+ *
+ * The tables are listed as what is open, from the branch the rows come from,
+ * so a trashed table or one that exists on another branch only stays shut.
+ * Main's own drafts are read only where the render compares drafts
+ * (`mainDrafts`, the merge review); elsewhere main shows what is published.
+ */
+export async function draftLoopRowsFor(
+  db: DbClient,
+  scope: BranchScope,
+  reader: DataPrincipal,
+  mainDrafts = false,
+): Promise<ReaderLoopRows> {
+  const everyRow = !seesOnlyOwnRows(reader)
+  const readScope = everyRow ? scope : MAIN_SCOPE
+  const drafts = everyRow && (mainDrafts || !isMainScope(scope))
+  if (canSeeEveryDraftRow(reader)) return { branchId: readScope.branchId, drafts }
+
+  const mainTables = await listDataTables(db, MAIN_SCOPE)
+  const readTables = isMainScope(readScope) ? mainTables : await listDataTables(db, readScope)
+  const open = readTables.filter((table) => canReadTable(reader, table) && (everyRow || table.kind !== 'data'))
+  const membersOnly = closedContentFor(await getAccessIndex(db, getPublishVersion()), null)
+  // Public means a visitor can reach it on the published site: a page, or
+  // an entry of a post type the published site has an entry template for.
+  const published = await getLatestPublishedSiteSnapshot(db)
+  const reachable = (table: DataTable): boolean => published !== null && (table.kind === 'page'
+    || (table.kind === 'postType' && resolveTemplateChain(published.site, { kind: 'entry', tableSlug: table.slug }).length > 0))
+  const visitorTables = mainTables.filter((table) => reachable(table) && !membersOnly.tableIds.has(table.id))
+  return {
+    branchId: readScope.branchId,
+    drafts,
+    openTableIds: new Set(open.map((table) => table.id)),
+    publicTableIds: new Set(visitorTables.map((table) => table.id)),
+    // Pages read as a visitor leave out the pages limited to members.
+    ...(canReadTable(reader, { system: true }) ? {} : { closed: { tableIds: new Set<string>(), pageSlugs: membersOnly.pageSlugs } }),
+  }
+}
+
 export async function prefetchLoopData(
   page: Page,
   site: SiteDocument,
   db: DbClient,
   url?: URL,
   options?: {
-    /** Per-request context for request-dependent sources (Layer C holes). */
-    request?: SourceRequestContext
+    /** The request each source is given, for request-time renders (Layer C holes, previews). */
+    requestFor?: (source: PrefetchedLoopEntitySource) => Promise<SourceRequestContext>
     /** Limit the walk to a subtree (the hole node id). Defaults to page root. */
     rootNodeId?: string
+    /** Branch whose rows loops read; absent means main (publishing, public routes). */
+    branchId?: string
+    drafts?: boolean
+    /** What the visitor may not open; set on every public render. */
+    closed?: ClosedContent
+    /** The only tables a signed-in reader's render may read; see `draftLoopRowsFor`. */
+    openTableIds?: ReadonlySet<string>
+    publicTableIds?: ReadonlySet<string>
   },
 ): Promise<LoopDataMap> {
   const nodes = collectLoopNodes(page, site, options?.rootNodeId)
@@ -291,7 +405,7 @@ export async function prefetchLoopData(
     nodes.map(async (node) => {
       const props = readLoopProps(node)
       const source = props.sourceId ? loopSourceRegistry.get(props.sourceId) : undefined
-      if (!source || source.kind === 'contextual') {
+      if (!source || source.kind === 'contextual' || source.kind === 'remote') {
         return [
           node.id,
           { items: [], totalItems: 0, pageNumber: 1, hasMore: false },
@@ -301,7 +415,12 @@ export async function prefetchLoopData(
         db,
         site,
         url,
-        request: options?.request,
+        requestFor: options?.requestFor,
+        branchId: options?.branchId,
+        drafts: options?.drafts,
+        closed: options?.closed,
+        openTableIds: options?.openTableIds,
+        publicTableIds: options?.publicTableIds,
       })
       return [node.id, data] as [string, ResolvedLoopData]
     }),
