@@ -84,13 +84,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # `github.repository` is not guaranteed lowercase (this fork lives under
+      # WYRE-AI), and GHCR image refs must be. Computed once here so the image
+      # tag can't silently point at upstream's own corebunch/instatic package.
+      - name: Resolve GHCR image repo
+        id: repo
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          echo "image=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       # Labels only: the tags are applied once, to the merged manifest, by the
       # `image` job. The version pattern keeps the version label semver-shaped.
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/corebunch/instatic
+          images: ghcr.io/${{ steps.repo.outputs.image }}
           tags: |
             type=semver,pattern={{version}}
 
@@ -100,7 +110,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=ghcr.io/corebunch/instatic,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             INSTATIC_VERSION=${{ steps.version.outputs.version }}
@@ -155,6 +165,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # `github.repository` is not guaranteed lowercase (this fork lives under
+      # WYRE-AI), and GHCR image refs must be. Computed once here so the image
+      # tag can't silently point at upstream's own corebunch/instatic package.
+      - name: Resolve GHCR image repo
+        id: repo
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          echo "image=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       # The moving major tag (`:1`) starts with 1.0.0: a `:0` tag would promise
       # compatibility across pre-1.0 releases that never had it.
       # A prerelease tag (v1.0.0-rc.1) publishes its own version tag only:
@@ -163,7 +183,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/corebunch/instatic
+          images: ghcr.io/${{ steps.repo.outputs.image }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -187,14 +207,14 @@ jobs:
             ARGS+=(--tag "$TAG")
           done
           for DIGEST in "${DIGESTS[@]}"; do
-            ARGS+=("ghcr.io/corebunch/instatic@sha256:$DIGEST")
+            ARGS+=("ghcr.io/${{ steps.repo.outputs.image }}@sha256:$DIGEST")
           done
           docker buildx imagetools create "${ARGS[@]}"
 
       - name: Inspect published image
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: docker buildx imagetools inspect "ghcr.io/corebunch/instatic:${VERSION}"
+        run: docker buildx imagetools inspect "ghcr.io/${{ steps.repo.outputs.image }}:${VERSION}"
 
   release:
     name: Create GitHub Release

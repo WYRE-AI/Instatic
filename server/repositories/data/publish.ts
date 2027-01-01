@@ -131,6 +131,12 @@ export function previousRouteChanged(previous: PreviousPublishedRoute, currentSl
 /**
  * Transactional write of one row publish. DB writes only — the publish lock,
  * artefact bake, and cache bump are owned by `server/publish/publishRow.ts`.
+ *
+ * `published_at` is stamped only on the FIRST publish (when it is currently
+ * null) and preserved on every later republish — republishing an already-
+ * published row (e.g. after an edit) bumps `updated_at` but must not move
+ * `published_at`, since post-type loops sort on it and a moved timestamp
+ * silently reorders the index regardless of true editorial date.
  */
 export async function persistDataRowPublish(
   db: DbClient,
@@ -162,7 +168,24 @@ export async function persistDataRowPublish(
     const versionNumber = await nextDataRowVersionNumber(tx, rowId)
     const versionId = nanoid()
     const now = nowIso()
-    const publishedAt = publishedAtOverride ?? row.publishedAt ?? now
+
+    // Resolve published_at inside the row UPDATE (and RETURN it) so a
+    // concurrent setDataRowPublishedAt cannot leave data_rows and the new
+    // data_row_versions row with different dates. The UPDATE takes the row
+    // lock on Postgres; SQLite serializes writers on the shared connection.
+    // coalesce(override, published_at, now) keeps first-publish semantics
+    // while still allowing an explicit override / backdate.
+    // active_version_id is set in a second UPDATE after the version insert
+    // because data_rows.active_version_id FKs to data_row_versions(id).
+    const { rows: stampedRows } = await tx<{ published_at: string | Date }>`
+      update data_rows
+      set published_at = coalesce(${publishedAtOverride ?? null}, published_at, ${now})
+      where id = ${row.id}
+        and deleted_at is null
+      returning published_at
+    `
+    if (!stampedRows[0]) throw new Error('data row publish update failed')
+    const publishedAt = isoDate(stampedRows[0].published_at)
 
     await tx`
       insert into data_row_versions
@@ -184,7 +207,6 @@ export async function persistDataRowPublish(
       set status = 'published',
           active_version_id = ${versionId},
           published_by_user_id = ${publisherUserId},
-          published_at = ${publishedAt},
           updated_by_user_id = ${publisherUserId},
           updated_at = ${now}
       where id = ${row.id}
@@ -221,7 +243,7 @@ export async function persistDataRowPublish(
         cells: publishedRow.cells,
         slug: publishedRow.slug,
         publishedByUserId: publisherUserId,
-        publishedAt: publishedRow.publishedAt ?? publishedAt,
+        publishedAt,
         createdAt: now,
       },
       previousRoute,
